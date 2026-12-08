@@ -1,0 +1,17 @@
+# Environment variables
+.env
+
+# Compiled Java classes
+build/
+*.class
+
+# IDE files
+.idea/
+.vscode/
+
+# Logs
+*.log
+logs/
+
+# OS files
+.DS_Store
