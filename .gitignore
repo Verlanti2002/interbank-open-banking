@@ -1,13 +1,13 @@
 # Environment variables
 .env
 
-# Compiled Java classes
-build/
+# Java compiled files
+out/
 *.class
 
 # IDE files
 .idea/
-.vscode/
+*.iml
 
 # Logs
 *.log

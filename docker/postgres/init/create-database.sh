@@ -3,7 +3,7 @@
 
 set -e
 
-echo "Creating InterBank databases and users..."
+echo "Creating InterBank databases and application users"
 
 psql \
     --username "$POSTGRES_USER" \
@@ -32,4 +32,44 @@ CREATE DATABASE bpm_db OWNER bpm_app;
 
 SQL
 
-echo "Database initialization completed."
+echo "Database and user creation completed."
+
+echo "Initializing InterBank schema..."
+psql -v ON_ERROR_STOP=1 \
+    --username interbank_app \
+    --dbname interbank_db \
+    -f /sql/interbank/schema.sql
+
+echo "Initializing InterBank demo data..."
+psql -v ON_ERROR_STOP=1 \
+    --username interbank_app \
+    --dbname interbank_db \
+    -f /sql/interbank/seed.sql
+
+echo "Initializing bank schemas and demo data..."
+
+for bank in unicredit isp bpm; do
+
+    case "$bank" in
+        unicredit) db_user="unicredit_app" ;;
+        isp)       db_user="isp_app" ;;
+        bpm)       db_user="bpm_app" ;;
+    esac
+
+    echo "Initializing $bank schema..."
+
+    psql -v ON_ERROR_STOP=1 \
+        --username "$db_user" \
+        --dbname "${bank}_db" \
+        -f /sql/bank/schema.sql
+
+    echo "Initializing $bank demo data..."
+
+    psql -v ON_ERROR_STOP=1 \
+        --username "$db_user" \
+        --dbname "${bank}_db" \
+        -f "/sql/bank/$bank/seed.sql"
+
+done
+
+echo "All databases initialized successfully."
