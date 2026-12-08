@@ -1,0 +1,38 @@
+
+{
+  "banks": [
+    {
+      "bankId": "UNICREDIT",
+      "bankName": "UniCredit",
+      "bic": "UNCRITMMXXX",
+      "abi": "02008",
+      "cab": "66323",
+      "countryCode": "IT",
+      "host": "localhost",
+      "rmiPort": 1101,
+      "serviceName": "BankService_UNICREDIT"
+    },
+    {
+      "bankId": "MPS",
+      "bankName": "Intesa Sanpaolo",
+      "bic": "BCITITMMXXX",
+      "abi": "03069",
+      "cab": "66323",
+      "countryCode": "IT",
+      "host": "localhost",
+      "rmiPort": 1102,
+      "serviceName": "BankService_MPS"
+    },
+    {
+      "bankId": "BPM",
+      "bankName": "Banco BPM",
+      "bic": "BAPPIT21XXX",
+      "abi": "05034",
+      "cab": "66320",
+      "countryCode": "IT",
+      "host": "localhost",
+      "rmiPort": 1103,
+      "serviceName": "BankService_BPM"
+    }
+  ]
+}
