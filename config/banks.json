@@ -13,7 +13,7 @@
       "serviceName": "BankService_UNICREDIT"
     },
     {
-      "bankId": "MPS",
+      "bankId": "ISP",
       "bankName": "Intesa Sanpaolo",
       "bic": "BCITITMMXXX",
       "abi": "03069",
@@ -21,7 +21,7 @@
       "countryCode": "IT",
       "host": "localhost",
       "rmiPort": 1102,
-      "serviceName": "BankService_MPS"
+      "serviceName": "BankService_ISP"
     },
     {
       "bankId": "BPM",
