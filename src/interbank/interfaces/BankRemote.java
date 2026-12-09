@@ -15,4 +15,7 @@ public interface BankRemote extends Remote {
 
     // Returns the name of the banking institution
     String getBankName() throws RemoteException;
+
+    // Temporary diagnostic operation
+    int getBankAccountCount() throws RemoteException;
 }
