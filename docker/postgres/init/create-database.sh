@@ -6,6 +6,7 @@ set -e
 echo "Creating InterBank databases and application users"
 
 psql \
+    -v ON_ERROR_STOP=1 \
     --username "$POSTGRES_USER" \
     --dbname postgres \
     -v interbank_password="$INTERBANK_DB_PASSWORD" \

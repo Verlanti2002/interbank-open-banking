@@ -15,9 +15,7 @@ public class DatabaseConnectionTest {
 
         try (Connection connection = DatabaseConfig.getConnection();
              Statement statement = connection.createStatement();
-             ResultSet resultSet = statement.executeQuery(
-                     "SELECT current_database(), current_user"
-             )) {
+             ResultSet resultSet = statement.executeQuery("SELECT current_database(), current_user")) {
 
             if (resultSet.next()) {
                 String databaseName = resultSet.getString(1);

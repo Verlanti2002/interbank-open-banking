@@ -4,7 +4,7 @@
 -- Registered InterBank users
 CREATE TABLE users (
     user_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    username VARCHAR(50) NOT NULL UNIQUE,
+    email VARCHAR(50) NOT NULL UNIQUE,
     password_hash VARCHAR(255) NOT NULL,
     password_salt VARCHAR(64) NOT NULL,
     iterations INTEGER NOT NULL,
@@ -54,12 +54,14 @@ CREATE UNIQUE INDEX uq_active_bank_connection ON bank_connections(user_id, bank_
 
 -- Bank accounts linked to InterBank users
 CREATE TABLE linked_accounts (
-     linked_account_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-     connection_id UUID NOT NULL,
-     external_account_id UUID NOT NULL,
-     iban VARCHAR(34) NOT NULL,
-     currency CHAR(3) NOT NULL DEFAULT 'EUR',
-     linked_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    linked_account_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    connection_id UUID NOT NULL,
+    external_account_id UUID NOT NULL,
+    iban VARCHAR(34) NOT NULL,
+    currency CHAR(3) NOT NULL DEFAULT 'EUR',
+    owner VARCHAR(50) NOT NULL,
+    opened_at TIMESTAMP NOT NULL,
+    linked_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
      CONSTRAINT fk_linked_accounts_connection
          FOREIGN KEY (connection_id)

@@ -8,42 +8,42 @@ INSERT INTO customers (
 VALUES
     (
         'd387b960-eed7-5300-87c2-f681d45785e3',
-        'RSSMRA90A01F257X', 'Mario', 'Rossi',
-        '1990-01-01', 'mario.rossi@example.test', '+393331112233'
+        'RMNANN99R05E187X', 'Anna', 'Romano',
+        '1999-05-18', 'anna.romano@example.it', '+393662520215'
     ),
     (
         'b1e2c5dd-b950-5643-b316-f3eb2a8fc319',
-        'BNCGLI92C41H501Z', 'Giulia', 'Bianchi',
-        '1992-03-01', 'giulia.bianchi@example.test', '+393332223344'
+        'ESTMTT94C19G341T', 'Mattia', 'Esposito',
+        '1994-01-09', 'mattia.esposito@example.it', '+393322022351'
     ),
     (
         '1cd331d4-1a87-549d-8494-7175f2c8ec1c',
-        'VRDLCU88D15D612K', 'Luca', 'Verdi',
-        '1988-04-15', 'luca.verdi@example.test', '+393333334455'
+        'RCCRCO88D15D612K', 'Riccardo', 'Ricci',
+        '1988-04-15', 'riccardo.ricci@example.it', '+393969211645'
     );
 
 INSERT INTO credentials (
-    customer_id, username, password_hash,
+    customer_id, client_code, password_hash,
     password_salt, iterations
 )
 VALUES
     (
         'd387b960-eed7-5300-87c2-f681d45785e3',
-        'mrossi',
+        '45456783',
         'f4ed1f6f23702e5a7532ad70ddeda4a1d5c39788b0cb980c2d10db026c90b683',
         'e971775beebe7468d8255c1507f0f40a',
         310000
     ),
     (
         'b1e2c5dd-b950-5643-b316-f3eb2a8fc319',
-        'gbianchi',
+        '78834540',
         '261f7bf25b41034490bde98742c27ba8fca11493aa38aad32575f47084721d8f',
         '5b95e615711df1e5d05b47bc772c37cc',
         310000
     ),
     (
         '1cd331d4-1a87-549d-8494-7175f2c8ec1c',
-        'lverdi',
+        '10025345',
         '18919b22adb771cde81e79d3bc493272b442e81cd58c22d816208f9a1e83694a',
         'cc0aa6a0cbea3b71ee4fdc4ba1a54f12',
         310000
@@ -56,13 +56,13 @@ VALUES
     (
         'c48d7cad-6b70-50b5-aff6-3f0b9f735698',
         'd387b960-eed7-5300-87c2-f681d45785e3',
-        'IT47X0000300001003000000001',
+        'IT02J0503466320003000000001',
         'EUR', 2450.50
     ),
     (
         '90ef91e6-789a-5e60-8060-bd00444ad545',
         'b1e2c5dd-b950-5643-b316-f3eb2a8fc319',
-        'IT28X0000300002003000000002',
+        'IT53L0503466320003000000003',
         'EUR', 1820.00
     ),
     (
