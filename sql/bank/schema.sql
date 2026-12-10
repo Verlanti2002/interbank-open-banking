@@ -81,10 +81,10 @@ CREATE TABLE transactions (
 
     CONSTRAINT chk_transaction_status
         CHECK (status IN (
-                        'PENDING',
-                        'COMPLETED',
-                        'FAILED',
-                        'REVERSED'
+            'PENDING',
+            'COMPLETED',
+            'FAILED',
+            'REVERSED'
         ))
 );
 
@@ -99,7 +99,6 @@ CREATE INDEX idx_transactions_created_at ON transactions(created_at);
 CREATE UNIQUE INDEX uq_transactions_reference_type
     ON transactions(reference_id, type)
     WHERE reference_id IS NOT NULL;
-
 
 -- Bank access tokens issued to InterBank
 CREATE TABLE bank_access_tokens (
