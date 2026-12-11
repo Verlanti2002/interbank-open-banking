@@ -14,6 +14,8 @@ import java.util.UUID;
 // Defines the remote operations exposed by a banking institution
 public interface BankRemote extends Remote {
 
+    boolean ping() throws RemoteException;
+
     // Returns the identifier of the banking institution
     String getBankId() throws RemoteException;
 
@@ -40,6 +42,8 @@ public interface BankRemote extends Remote {
 
     // Executes an intra-bank transfer
     TransactionResult transfer(String accessToken, UUID sourceAccountId, String destinationIban, BigDecimal amount, String description) throws RemoteException;
+
+    Transaction getInterbankTransferStatus(String coordinatorKey, UUID referenceId, String transactionType) throws RemoteException;
 
     // Debits an account for an interbank transfer
     TransactionResult debitInterbankTransfer(String accessToken, UUID sourceAccountId, String destinationIban, BigDecimal amount, UUID referenceId, String description) throws RemoteException;

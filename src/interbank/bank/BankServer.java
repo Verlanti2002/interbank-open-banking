@@ -1,4 +1,3 @@
-
 package interbank.bank;
 
 import interbank.interfaces.BankRemote;
@@ -10,8 +9,10 @@ import java.rmi.server.UnicastRemoteObject;
 // Starts a banking institution server and registers its remote service
 public class BankServer {
 
-    private static final String REGISTRY_HOST = "127.0.0.1";
-    private static final int REGISTRY_PORT = 1099;
+    private static final String SERVER_HOST = "127.0.0.1";
+
+    // Keep a strong static reference so the Garbage Collector never collects the remote object
+    private static BankRemoteImpl implementation;
 
     public static void main(String[] args) {
 
@@ -35,17 +36,13 @@ public class BankServer {
 
         try {
             // Configures the hostname advertised by the RMI server
-            System.setProperty("java.rmi.server.hostname", REGISTRY_HOST);
+            System.setProperty("java.rmi.server.hostname", SERVER_HOST);
 
-            // Connects to the existing RMI registry
-            Registry registry = LocateRegistry.getRegistry(
-                    REGISTRY_HOST,
-                    REGISTRY_PORT
-            );
+            // Creates a dedicated RMI registry for this bank on its own port
+            Registry registry = LocateRegistry.createRegistry(rmiPort);
 
             // Creates and exports the bank implementation
-            BankRemoteImpl implementation =
-                    new BankRemoteImpl(bankId, bankName);
+            implementation = new BankRemoteImpl(bankId, bankName);
 
             BankRemote bank = (BankRemote) UnicastRemoteObject.exportObject(implementation, rmiPort);
 
@@ -54,8 +51,7 @@ public class BankServer {
 
             System.out.println(bankName + " server started successfully!");
             System.out.println("Bank ID: " + bankId);
-            System.out.println("Registry port: " + REGISTRY_PORT);
-            System.out.println("Bank RMI port: " + rmiPort);
+            System.out.println("RMI Registry & Object port: " + rmiPort);
             System.out.println("Service name: " + serviceName);
 
         } catch (Exception e) {

@@ -79,3 +79,33 @@ CREATE TABLE linked_accounts (
 CREATE INDEX idx_connections_user ON bank_connections(user_id);
 
 CREATE INDEX idx_linked_accounts_connection ON linked_accounts(connection_id);
+
+-- Tracks interbank transfer states for crash recovery and Saga orchestration
+CREATE TABLE interbank_transfers (
+     reference_id UUID PRIMARY KEY,
+     user_id UUID NOT NULL,
+     source_bank_id VARCHAR(30) NOT NULL,
+     source_account_id UUID NOT NULL,
+     source_iban VARCHAR(34) NOT NULL,
+     destination_bank_id VARCHAR(30) NOT NULL,
+     destination_iban VARCHAR(34) NOT NULL,
+     amount NUMERIC(19,2) NOT NULL,
+     description VARCHAR(255),
+     status VARCHAR(20) NOT NULL,
+     retry_count INTEGER NOT NULL DEFAULT 0,
+     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+     CONSTRAINT chk_interbank_transfer_status
+         CHECK (status IN (
+                           'DEBIT_PENDING',
+                           'DEBITED',
+                           'CREDIT_FAILED',
+                           'COMPLETED',
+                           'REVERSED',
+                           'FAILED'
+             ))
+);
+
+CREATE INDEX idx_interbank_transfers_status
+    ON interbank_transfers(status)
+    WHERE status IN ('DEBIT_PENDING', 'DEBITED', 'CREDIT_FAILED');

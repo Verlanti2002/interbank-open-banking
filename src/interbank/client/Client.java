@@ -1,4 +1,3 @@
-
 package interbank.client;
 
 import interbank.interfaces.CoordinatorRemote;
@@ -12,7 +11,6 @@ import interbank.model.BankInfo;
 import java.math.BigDecimal;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
-import java.rmi.RemoteException;
 
 import java.sql.Timestamp;
 import java.util.List;
@@ -32,23 +30,27 @@ public class Client {
     public static void main(String[] args) {
 
         try {
-            // Connect to the InterBank coordinator
-            Registry registry = LocateRegistry.getRegistry(HOST, PORT);
-
-            CoordinatorRemote coordinator = (CoordinatorRemote) registry.lookup(SERVICE_NAME);
+            // Verify initial connection to the InterBank coordinator
+            getCoordinator();
 
             System.out.println("Welcome to InterBank!");
 
-            showMainMenu(coordinator);
+            showMainMenu();
 
         } catch (Exception e) {
             System.out.println("Unable to connect to InterBank.");
-            System.out.println(e.getMessage());
+            System.out.println(extractErrorMessage(e));
         }
     }
 
+    // Retrieves a fresh remote reference to the Coordinator
+    private static CoordinatorRemote getCoordinator() throws Exception {
+        Registry registry = LocateRegistry.getRegistry(HOST, PORT);
+        return (CoordinatorRemote) registry.lookup(SERVICE_NAME);
+    }
+
     // Displays the initial application menu
-    private static void showMainMenu(CoordinatorRemote coordinator) throws RemoteException {
+    private static void showMainMenu() {
 
         boolean running = true;
 
@@ -65,11 +67,11 @@ public class Client {
             switch (choice) {
 
                 case "1":
-                    register(coordinator);
+                    register();
                     break;
 
                 case "2":
-                    login(coordinator);
+                    login();
                     break;
 
                 case "0":
@@ -85,7 +87,7 @@ public class Client {
     }
 
     // Registers a new InterBank user
-    private static void register(CoordinatorRemote coordinator) throws RemoteException {
+    private static void register() {
 
         System.out.println("\n========== Registration ==========");
 
@@ -95,21 +97,21 @@ public class Client {
         String password = readPassword("Choose a password: ");
 
         try {
-            coordinator.registerUser(email, password);
+            getCoordinator().registerUser(email, password);
 
             System.out.println("Registration completed successfully!");
             System.out.println("\nPlease log in to continue.");
 
-            login(coordinator);
+            login();
 
-        } catch (RemoteException e) {
+        } catch (Exception e) {
             System.out.println("Registration failed.");
-            System.out.println(e.getMessage());
+            System.out.println(extractErrorMessage(e));
         }
     }
 
     // Authenticates an existing InterBank user
-    private static void login(CoordinatorRemote coordinator) throws RemoteException {
+    private static void login() {
 
         System.out.println("\n========== Login ==========");
 
@@ -119,7 +121,7 @@ public class Client {
         String password = readPassword("Password: ");
 
         try {
-            UUID userId = coordinator.loginUser(email, password);
+            UUID userId = getCoordinator().loginUser(email, password);
 
             if (userId == null) {
                 System.out.println("Login failed.");
@@ -128,11 +130,11 @@ public class Client {
 
             System.out.println("Login successful!");
 
-            showDashboard(coordinator, userId);
+            showDashboard(userId);
 
-        } catch (RemoteException e) {
+        } catch (Exception e) {
             System.out.println("Login failed.");
-            System.out.println(e.getMessage());
+            System.out.println(extractErrorMessage(e));
         }
     }
 
@@ -160,7 +162,7 @@ public class Client {
     }
 
     // Displays the dashboard after a successful login
-    private static void showDashboard(CoordinatorRemote coordinator, UUID userId) throws RemoteException {
+    private static void showDashboard(UUID userId) {
 
         boolean loggedIn = true;
 
@@ -177,11 +179,11 @@ public class Client {
             switch (choice) {
 
                 case "1":
-                    integrateBank(coordinator, userId);
+                    integrateBank(userId);
                     break;
 
                 case "2":
-                    manageAccounts(coordinator, userId);
+                    manageAccounts(userId);
                     break;
 
                 case "0":
@@ -197,12 +199,12 @@ public class Client {
     }
 
     // Handles the bank integration menu
-    private static void integrateBank(CoordinatorRemote coordinator, UUID userId) throws RemoteException {
+    private static void integrateBank(UUID userId) {
 
         System.out.println("\n========== Integrate a Bank ==========");
 
         try {
-            List<BankInfo> banks = coordinator.getAvailableBanks(userId);
+            List<BankInfo> banks = getCoordinator().getAvailableBanks(userId);
 
             if (banks.isEmpty()) {
                 System.out.println("All available banks are already integrated.");
@@ -247,7 +249,7 @@ public class Client {
 
             String bankPassword = readPassword("Password: ");
 
-            BankIntegrationResult result = coordinator.integrateBank(userId, bankId, clientCode, bankPassword);
+            BankIntegrationResult result = getCoordinator().integrateBank(userId, bankId, clientCode, bankPassword);
 
             if (result == null || result.getAccounts() == null) {
                 System.out.println("Bank integration failed.");
@@ -273,19 +275,19 @@ public class Client {
 
             System.out.println("--------------------------------");
 
-        } catch (RemoteException e) {
+        } catch (Exception e) {
             System.out.println("\nBank integration failed.");
-            System.out.println(e.getMessage());
+            System.out.println(extractErrorMessage(e));
         }
     }
 
     // Handles linked bank accounts
-    private static void manageAccounts(CoordinatorRemote coordinator, UUID userId) {
+    private static void manageAccounts(UUID userId) {
 
         System.out.println("\n========== Manage Accounts ==========");
 
         try {
-            List<LinkedAccountInfo> accounts = coordinator.getLinkedAccounts(userId);
+            List<LinkedAccountInfo> accounts = getCoordinator().getLinkedAccounts(userId);
 
             if (accounts.isEmpty()) {
                 System.out.println("You have no linked bank accounts.");
@@ -304,10 +306,19 @@ public class Client {
                 System.out.println("   Currency: " + account.getCurrency());
                 System.out.println("   Opened at: " + account.getOpenedAt());
 
+                // Check bank connection validity
                 if (isConnectionExpired(account.getTokenExpiresAt())) {
-                    System.out.println("   Status: Re-authentication required");
+                    System.out.println("   Bank connection: Re-authentication required");
                 } else {
-                    System.out.println("   Status: Connected");
+                    System.out.println("   Bank connection: Connected");
+                }
+
+                // Check actual bank server availability
+                try {
+                    getCoordinator().isBankOnline(userId, account.getLinkedAccountId());
+                    System.out.println("   Bank server: Online");
+                } catch (Exception e) {
+                    System.out.println("   Bank server: Offline");
                 }
             }
 
@@ -336,11 +347,26 @@ public class Client {
 
             LinkedAccountInfo selectedAccount = accounts.get(selected - 1);
 
-            showAccountDetails(coordinator, userId, selectedAccount);
+            // Check whether the selected bank server is available
+            try {
+                if (!getCoordinator().isBankOnline(userId, selectedAccount.getLinkedAccountId())) {
 
-        } catch (RemoteException e) {
+                    System.out.println("\nThe selected bank is currently unavailable.\n" + "Please try again later.");
+
+                    return;
+                }
+
+            } catch (Exception e) {
+
+                System.out.println("\nThe selected bank is currently unavailable.\n" + "Please try again later.");
+                return;
+            }
+
+            showAccountDetails(userId, selectedAccount);
+
+        } catch (Exception e) {
             System.out.println("Unable to retrieve bank accounts.");
-            System.out.println(e.getMessage());
+            System.out.println(extractErrorMessage(e));
         }
     }
 
@@ -351,7 +377,7 @@ public class Client {
     }
 
     // Displays account details and available operations
-    private static void showAccountDetails(CoordinatorRemote coordinator, UUID userId, LinkedAccountInfo account) {
+    private static void showAccountDetails(UUID userId, LinkedAccountInfo account) {
 
         if (isConnectionExpired(account.getTokenExpiresAt())) {
             System.out.println("\nThis bank connection has expired.");
@@ -378,23 +404,23 @@ public class Client {
             switch (choice) {
 
                 case "1":
-                    viewBalance(coordinator, userId, account);
+                    viewBalance(userId, account);
                     break;
 
                 case "2":
-                    deposit(coordinator, userId, account);
+                    deposit(userId, account);
                     break;
 
                 case "3":
-                    withdraw(coordinator, userId, account);
+                    withdraw(userId, account);
                     break;
 
                 case "4":
-                    showTransactionHistory(coordinator, userId, account);
+                    showTransactionHistory(userId, account);
                     break;
 
                 case "5":
-                    transfer(coordinator, userId, account);
+                    transfer(userId, account);
                     break;
 
                 case "0":
@@ -409,24 +435,24 @@ public class Client {
     }
 
     // Displays the current account balance
-    private static void viewBalance(CoordinatorRemote coordinator, UUID userId, LinkedAccountInfo account) {
+    private static void viewBalance(UUID userId, LinkedAccountInfo account) {
 
         System.out.println("\n========== Account Balance ==========");
 
         try {
-            BigDecimal balance = coordinator.getBalance(userId, account.getLinkedAccountId());
+            BigDecimal balance = getCoordinator().getBalance(userId, account.getLinkedAccountId());
 
             System.out.println("Bank Account ID: " + account.getLinkedAccountId());
             System.out.println("Balance: " + balance + " " + account.getCurrency());
 
-        } catch (RemoteException e) {
+        } catch (Exception e) {
             System.out.println("Unable to retrieve account balance.");
-            System.out.println(e.getMessage());
+            System.out.println(extractErrorMessage(e));
         }
     }
 
     // Deposits money into the selected account
-    private static void deposit(CoordinatorRemote coordinator, UUID userId, LinkedAccountInfo account) {
+    private static void deposit(UUID userId, LinkedAccountInfo account) {
 
         System.out.println("\n========== Deposit ==========");
 
@@ -437,7 +463,7 @@ public class Client {
         }
 
         try {
-            TransactionResult result = coordinator.deposit(
+            TransactionResult result = getCoordinator().deposit(
                     userId,
                     account.getLinkedAccountId(),
                     amount,
@@ -446,14 +472,14 @@ public class Client {
 
             printTransactionResult(result, account.getCurrency());
 
-        } catch (RemoteException e) {
+        } catch (Exception e) {
             System.out.println("Deposit failed.");
-            System.out.println(e.getMessage());
+            System.out.println(extractErrorMessage(e));
         }
     }
 
     // Withdraws money from the selected account
-    private static void withdraw(CoordinatorRemote coordinator, UUID userId, LinkedAccountInfo account) {
+    private static void withdraw(UUID userId, LinkedAccountInfo account) {
 
         System.out.println("\n========== Withdrawal ==========");
 
@@ -464,7 +490,7 @@ public class Client {
         }
 
         try {
-            TransactionResult result = coordinator.withdraw(
+            TransactionResult result = getCoordinator().withdraw(
                     userId,
                     account.getLinkedAccountId(),
                     amount,
@@ -473,14 +499,14 @@ public class Client {
 
             printTransactionResult(result, account.getCurrency());
 
-        } catch (RemoteException e) {
+        } catch (Exception e) {
             System.out.println("Withdrawal failed.");
-            System.out.println(e.getMessage());
+            System.out.println(extractErrorMessage(e));
         }
     }
 
     // Transfers money from the selected account
-    private static void transfer(CoordinatorRemote coordinator, UUID userId, LinkedAccountInfo account) {
+    private static void transfer(UUID userId, LinkedAccountInfo account) {
 
         System.out.println("\n========== Bank Transfer ==========");
 
@@ -497,7 +523,7 @@ public class Client {
         String description = scanner.nextLine();
 
         try {
-            TransactionResult result = coordinator.transfer(
+            TransactionResult result = getCoordinator().transfer(
                     userId,
                     account.getLinkedAccountId(),
                     destinationIban,
@@ -507,19 +533,19 @@ public class Client {
 
             printTransactionResult(result, account.getCurrency());
 
-        } catch (RemoteException e) {
+        } catch (Exception e) {
             System.out.println("Transfer failed.");
-            System.out.println(e.getMessage());
+            System.out.println(extractErrorMessage(e));
         }
     }
 
     // Retrieves and displays the account transaction history
-    private static void showTransactionHistory(CoordinatorRemote coordinator, UUID userId, LinkedAccountInfo account) {
+    private static void showTransactionHistory(UUID userId, LinkedAccountInfo account) {
 
         System.out.println("\n========== Transaction History ==========");
 
         try {
-            List<Transaction> transactions = coordinator.getTransactionHistory(userId, account.getLinkedAccountId());
+            List<Transaction> transactions = getCoordinator().getTransactionHistory(userId, account.getLinkedAccountId());
 
             if (transactions.isEmpty()) {
                 System.out.println("No transactions found.");
@@ -531,8 +557,7 @@ public class Client {
                 System.out.println("\n--------------------------------");
                 System.out.println("Transaction ID: " + transaction.getTransactionId());
                 System.out.println("Type: " + transaction.getType());
-                System.out.println("Amount: " + transaction.getAmount()
-                        + " " + transaction.getCurrency());
+                System.out.println("Amount: " + transaction.getAmount() + " " + transaction.getCurrency());
                 System.out.println("Status: " + transaction.getStatus());
 
                 if (transaction.getCounterpartyIban() != null) {
@@ -544,15 +569,18 @@ public class Client {
                 }
 
                 System.out.println("Date: " + transaction.getCreatedAt());
-                System.out.println("Reference ID: " + transaction.getReferenceId());
+
+                if (transaction.getReferenceId() != null) {
+                    System.out.println("Reference ID: " + transaction.getReferenceId());
+                }
             }
 
             System.out.println("\n--------------------------------");
             System.out.println("Total transactions: " + transactions.size());
 
-        } catch (RemoteException e) {
+        } catch (Exception e) {
             System.out.println("Unable to retrieve transaction history.");
-            System.out.println(e.getMessage());
+            System.out.println(extractErrorMessage(e));
         }
     }
 
@@ -594,6 +622,24 @@ public class Client {
             System.out.println(result.getMessage());
         } else {
             System.out.println("\nOperation failed.");
+            System.out.println(result.getMessage());
         }
+    }
+
+    // Extracts a clean, user-friendly message from RMI exceptions
+    private static String extractErrorMessage(Exception e) {
+        Throwable cause = e;
+        while (cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+
+        if (cause instanceof java.rmi.ConnectException
+                || cause instanceof java.rmi.NoSuchObjectException
+                || cause instanceof java.io.EOFException) {
+            return "Unable to reach the InterBank server. Please try again later.";
+        }
+
+        String msg = cause.getMessage();
+        return (msg != null && !msg.isBlank()) ? msg : "An unexpected error occurred.";
     }
 }

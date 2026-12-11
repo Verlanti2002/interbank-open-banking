@@ -16,6 +16,8 @@ import java.math.BigDecimal;
 // Defines the remote operations exposed by the InterBank coordinator
 public interface CoordinatorRemote extends Remote {
 
+    boolean isBankOnline(UUID userId, UUID linkedAccountId) throws RemoteException;
+
     // Registers a new InterBank user
     void registerUser(String email, String password) throws RemoteException;
 
@@ -43,7 +45,6 @@ public interface CoordinatorRemote extends Remote {
     // Retrieves the transaction history of a linked bank account
     List<Transaction> getTransactionHistory(UUID userId, UUID linkedAccountId) throws RemoteException;
 
-    // Executes an intra-bank or interbank transfer
-    // Interbank transfers are coordinated using the Two-Phase Commit protocol
+    // Interbank transfers are coordinated using an orchestrated Saga pattern with persistent recovery
     TransactionResult transfer(UUID userId, UUID linkedAccountId, String destinationIban, BigDecimal amount, String description) throws RemoteException;
 }

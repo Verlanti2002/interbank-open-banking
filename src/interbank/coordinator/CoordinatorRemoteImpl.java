@@ -1,4 +1,3 @@
-
 package interbank.coordinator;
 
 import interbank.config.DatabaseConfig;
@@ -31,11 +30,77 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.math.BigDecimal;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 // Implements the remote operations exposed by the InterBank coordinator
 public class CoordinatorRemoteImpl implements CoordinatorRemote {
 
-    private static final int REGISTRY_PORT = 1099;
+    private static final int MAX_RECOVERY_RETRIES = 5;
+    private final ScheduledExecutorService recoveryScheduler;
+
+    public CoordinatorRemoteImpl() {
+        this.recoveryScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "interbank-recovery-worker");
+            t.setDaemon(true);
+            return t;
+        });
+
+        // Runs recovery every 10 seconds starting 5 seconds after boot
+        this.recoveryScheduler.scheduleWithFixedDelay(
+                this::recoverPendingTransfers,
+                5,
+                10,
+                TimeUnit.SECONDS
+        );
+    }
+
+    // Checks whether the bank server associated with a linked account is reachable
+    @Override
+    public boolean isBankOnline(UUID userId, UUID linkedAccountId)
+            throws RemoteException {
+
+        if (userId == null || linkedAccountId == null) {
+            throw new RemoteException("Invalid linked account.");
+        }
+
+        String sql = """
+            SELECT b.bank_id
+            FROM linked_accounts la
+            JOIN bank_connections bc
+                ON la.connection_id = bc.connection_id
+            JOIN banks b
+                ON bc.bank_id = b.bank_id
+            WHERE bc.user_id = ?
+              AND la.linked_account_id = ?
+              AND bc.revoked_at IS NULL
+            """;
+
+        try (Connection connection = DatabaseConfig.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+
+            statement.setObject(1, userId);
+            statement.setObject(2, linkedAccountId);
+
+            try (ResultSet resultSet = statement.executeQuery()) {
+
+                if (!resultSet.next()) {
+                    throw new RemoteException("Linked account not found.");
+                }
+
+                String bankId = resultSet.getString("bank_id");
+
+                // getBankRemote also performs the ping check
+                getBankRemote(bankId);
+
+                return true;
+            }
+
+        } catch (SQLException | IllegalStateException e) {
+            throw new RemoteException("Unable to check bank server status.", e);
+        }
+    }
 
     @Override
     public void registerUser(String email, String password) throws RemoteException {
@@ -133,7 +198,6 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
-
     // Retrieves enabled banks not yet integrated by the user
     @Override
     public List<BankInfo> getAvailableBanks(UUID userId) throws RemoteException {
@@ -186,16 +250,15 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         return banks;
     }
 
-
-    // Retrieves the remote service of a banking institution
+    // Retrieves and checks the remote service of a banking institution
     private BankRemote getBankRemote(String bankId) throws RemoteException {
 
         String sql = """
-                SELECT host, service_name
-                FROM banks
-                WHERE bank_id = ?
-                  AND enabled = TRUE
-                """;
+            SELECT host, rmi_port, service_name
+            FROM banks
+            WHERE bank_id = ?
+              AND enabled = TRUE
+            """;
 
         try (Connection connection = DatabaseConfig.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -206,23 +269,30 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
 
                 if (!resultSet.next()) {
                     throw new RemoteException(
-                            "Bank not found or unavailable: " + bankId
+                            "Bank not found or disabled: " + bankId
                     );
                 }
 
                 Registry registry = LocateRegistry.getRegistry(
                         resultSet.getString("host"),
-                        REGISTRY_PORT
+                        resultSet.getInt("rmi_port")
                 );
 
-                return (BankRemote) registry.lookup(
+                BankRemote bank = (BankRemote) registry.lookup(
                         resultSet.getString("service_name")
                 );
+
+                // Verify that the actual bank server is reachable
+                if (!bank.ping()) {
+                    throw new RemoteException(
+                            "The bank server is currently unavailable: " + bankId
+                    );
+                }
+
+                return bank;
             }
 
-        } catch (SQLException | NotBoundException |
-                 IllegalStateException e) {
-
+        } catch (SQLException | NotBoundException | IllegalStateException e) {
             throw new RemoteException("Unable to contact banking institution: " + bankId, e);
         }
     }
@@ -238,7 +308,6 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             throw new RemoteException("Invalid bank integration data.");
         }
 
-        // Authenticate the customer with the selected bank
         BankRemote bank = getBankRemote(bankId);
 
         BankAuthenticationResult authentication = bank.authenticateCustomer(clientCode, bankPassword);
@@ -251,12 +320,10 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             throw new RemoteException("Bank authentication returned no usable accounts.");
         }
 
-        // Encrypt the access token before storing it in InterBank
         String encryptedToken;
 
         try {
-            encryptedToken = TokenEncryption.encrypt(authentication.getAccessToken()
-            );
+            encryptedToken = TokenEncryption.encrypt(authentication.getAccessToken());
         } catch (GeneralSecurityException | IllegalStateException e) {
             throw new RemoteException("Unable to encrypt bank access token.", e);
         }
@@ -301,15 +368,12 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
 
             try {
 
-                // Mark expired connections as revoked
                 try (PreparedStatement statement = connection.prepareStatement(expireOldConnectionsSql)) {
-
                     statement.setObject(1, userId);
                     statement.setString(2, bankId);
                     statement.executeUpdate();
                 }
 
-                // Create the new bank connection
                 UUID connectionId;
 
                 try (PreparedStatement statement = connection.prepareStatement(connectionSql)) {
@@ -325,12 +389,10 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                             throw new SQLException("Unable to create bank connection.");
                         }
 
-                        connectionId = resultSet.getObject("connection_id", UUID.class
-                        );
+                        connectionId = resultSet.getObject("connection_id", UUID.class);
                     }
                 }
 
-                // Link all accounts returned by the bank
                 try (PreparedStatement statement = connection.prepareStatement(accountSql)) {
 
                     for (BankAccountInfo account : authentication.getAccounts()) {
@@ -359,15 +421,12 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                 }
 
                 throw new RemoteException("Unable to save bank integration.", e);
-
             }
 
         } catch (SQLException | IllegalStateException e) {
-
             throw new RemoteException("Unable to access InterBank database.", e);
         }
     }
-
 
     // Retrieves all bank accounts linked to an InterBank user
     @Override
@@ -434,19 +493,12 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
-
-    // Executes an intra-bank or interbank transfer
+    // Executes an intra-bank or interbank transfer using Saga persistence
     @Override
-    public TransactionResult transfer(
-            UUID userId,
-            UUID linkedAccountId,
-            String destinationIban,
-            BigDecimal amount,
-            String description
-    ) throws RemoteException {
+    public TransactionResult transfer(UUID userId, UUID linkedAccountId, String destinationIban, BigDecimal amount, String description) throws RemoteException {
 
         if (userId == null || linkedAccountId == null) {
-            throw new RemoteException("Invalid user or account.");
+            throw new RemoteException("Please log in and select an account.");
         }
 
         if (amount == null
@@ -454,40 +506,36 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                 || amount.stripTrailingZeros().scale() > 2
                 || amount.precision() - amount.scale() > 17) {
 
-            throw new RemoteException("Invalid transfer amount.");
+            throw new RemoteException("Please enter a valid transfer amount.");
         }
 
         if (destinationIban == null) {
-            throw new RemoteException("Invalid destination IBAN.");
+            throw new RemoteException("Please enter the recipient's IBAN.");
         }
 
         destinationIban = destinationIban.trim().toUpperCase();
 
-        // Validate the Italian IBAN format
-        if (!destinationIban.matches(
-                "IT[0-9]{2}[A-Z][0-9]{10}[A-Z0-9]{12}")) {
-
-            throw new RemoteException("Invalid Italian IBAN format.");
+        if (!destinationIban.matches("IT[0-9]{2}[A-Z][0-9]{10}[A-Z0-9]{12}")) {
+            throw new RemoteException("The recipient's IBAN is not valid.");
         }
 
-        // Retrieve the source account and its bank connection
         String sourceSql = """
-                SELECT
-                    la.external_account_id,
-                    la.iban,
-                    la.currency,
-                    bc.encrypted_access_token,
-                    b.bank_id
-                FROM linked_accounts la
-                JOIN bank_connections bc
-                    ON la.connection_id = bc.connection_id
-                JOIN banks b
-                    ON bc.bank_id = b.bank_id
-                WHERE bc.user_id = ?
-                  AND la.linked_account_id = ?
-                  AND bc.revoked_at IS NULL
-                  AND bc.expires_at > CURRENT_TIMESTAMP
-                """;
+            SELECT
+                la.external_account_id,
+                la.iban,
+                la.currency,
+                bc.encrypted_access_token,
+                b.bank_id
+            FROM linked_accounts la
+            JOIN bank_connections bc
+                ON la.connection_id = bc.connection_id
+            JOIN banks b
+                ON bc.bank_id = b.bank_id
+            WHERE bc.user_id = ?
+              AND la.linked_account_id = ?
+              AND bc.revoked_at IS NULL
+              AND bc.expires_at > CURRENT_TIMESTAMP
+            """;
 
         UUID sourceAccountId;
         String sourceIban;
@@ -496,8 +544,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         String encryptedToken;
 
         try (Connection connection = DatabaseConfig.getConnection();
-             PreparedStatement statement =
-                     connection.prepareStatement(sourceSql)) {
+             PreparedStatement statement = connection.prepareStatement(sourceSql)) {
 
             statement.setObject(1, userId);
             statement.setObject(2, linkedAccountId);
@@ -505,121 +552,126 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             try (ResultSet resultSet = statement.executeQuery()) {
 
                 if (!resultSet.next()) {
-                    throw new RemoteException(
-                            "Source account not found or bank connection expired."
-                    );
+                    throw new RemoteException("The selected account is unavailable. Please reconnect your bank.");
                 }
 
-                sourceAccountId = resultSet.getObject(
-                        "external_account_id", UUID.class
-                );
-
+                sourceAccountId = resultSet.getObject("external_account_id", UUID.class);
                 sourceIban = resultSet.getString("iban");
                 sourceCurrency = resultSet.getString("currency");
                 sourceBankId = resultSet.getString("bank_id");
-                encryptedToken = resultSet.getString(
-                        "encrypted_access_token"
-                );
+                encryptedToken = resultSet.getString("encrypted_access_token");
             }
 
+        } catch (RemoteException e) {
+            throw e;
         } catch (SQLException | IllegalStateException e) {
-            throw new RemoteException("Unable to retrieve source account.", e);
+            throw new RemoteException("Unable to retrieve the selected account.", e);
         }
 
         if (!"EUR".equalsIgnoreCase(sourceCurrency)) {
             throw new RemoteException("Only EUR transfers are supported.");
         }
 
-        // Prevent transfers to the same account
         if (sourceIban.equalsIgnoreCase(destinationIban)) {
-            throw new RemoteException(
-                    "Source and destination accounts must be different."
-            );
+            throw new RemoteException("The source and destination accounts must be different.");
         }
 
-        // Identify the destination bank using the ABI
         String destinationAbi = destinationIban.substring(5, 10);
 
         String destinationBankSql = """
-                SELECT bank_id
-                FROM banks
-                WHERE abi = ?
-                  AND enabled = TRUE
-                """;
+            SELECT bank_id
+            FROM banks
+            WHERE abi = ?
+              AND enabled = TRUE
+            """;
 
         String destinationBankId;
 
         try (Connection connection = DatabaseConfig.getConnection();
-             PreparedStatement statement =
-                     connection.prepareStatement(destinationBankSql)) {
+             PreparedStatement statement = connection.prepareStatement(destinationBankSql)) {
 
             statement.setString(1, destinationAbi);
 
             try (ResultSet resultSet = statement.executeQuery()) {
 
                 if (!resultSet.next()) {
-                    throw new RemoteException(
-                            "Destination bank not found or unavailable."
-                    );
+                    throw new RemoteException("The recipient's bank is not supported or is currently unavailable.");
                 }
 
                 destinationBankId = resultSet.getString("bank_id");
             }
 
+        } catch (RemoteException e) {
+            throw e;
         } catch (SQLException | IllegalStateException e) {
-            throw new RemoteException(
-                    "Unable to identify destination bank.", e
-            );
+            throw new RemoteException("Unable to identify the recipient's bank.", e);
         }
 
-        // Decrypt the source bank access token
         String accessToken;
 
         try {
             accessToken = TokenEncryption.decrypt(encryptedToken);
         } catch (GeneralSecurityException | IllegalStateException e) {
-            throw new RemoteException(
-                    "Unable to decrypt bank access token.", e
-            );
+            throw new RemoteException("Unable to access the selected bank account. Please reconnect your bank.", e);
         }
 
-        // Retrieve the source bank service
-        BankRemote sourceBank = getBankRemote(sourceBankId);
+        BankRemote sourceBank;
 
-        // Handle transfers between accounts of the same bank
+        try {
+            sourceBank = getBankRemote(sourceBankId);
+        } catch (RemoteException e) {
+            throw new RemoteException("Your bank is currently unavailable. Please try again later.");
+        }
+
+        // Intra-bank transfer
         if (sourceBankId.equals(destinationBankId)) {
-
-            return sourceBank.transfer(
-                    accessToken,
-                    sourceAccountId,
-                    destinationIban,
-                    amount,
-                    description
-            );
+            try {
+                return sourceBank.transfer(
+                        accessToken,
+                        sourceAccountId,
+                        destinationIban,
+                        amount,
+                        description
+                );
+            } catch (RemoteException e) {
+                throw new RemoteException("The transfer could not be completed. Please check your account before trying again.");
+            }
         }
 
-        // Retrieve the destination bank service
-        BankRemote destinationBank = getBankRemote(destinationBankId);
+        BankRemote destinationBank;
 
-        // Retrieve the shared coordinator key
-        String coordinatorKey = System.getenv(
-                "INTERBANK_COORDINATOR_KEY"
-        );
+        try {
+            destinationBank = getBankRemote(destinationBankId);
+        } catch (RemoteException e) {
+            throw new RemoteException("The recipient's bank is currently unavailable. No transfer was started.");
+        }
+
+        String coordinatorKey = System.getenv("INTERBANK_COORDINATOR_KEY");
 
         if (coordinatorKey == null || coordinatorKey.isBlank()) {
-            throw new RemoteException(
-                    "Coordinator key is not configured."
-            );
+            throw new RemoteException("The transfer service is temporarily unavailable.");
         }
 
-        // Generate a unique reference for this interbank transfer
         UUID referenceId = UUID.randomUUID();
 
-        // Debit the source account
+        // STEP 1: Persist Saga state as DEBIT_PENDING before calling source bank
+        saveTransferState(
+                referenceId,
+                userId,
+                sourceBankId,
+                sourceAccountId,
+                sourceIban,
+                destinationBankId,
+                destinationIban,
+                amount,
+                description,
+                "DEBIT_PENDING"
+        );
+
+        // STEP 2: Debit the source account
         TransactionResult debitResult;
 
         try {
-
             debitResult = sourceBank.debitInterbankTransfer(
                     accessToken,
                     sourceAccountId,
@@ -628,36 +680,27 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                     referenceId,
                     description
             );
-
         } catch (RemoteException e) {
-
-            // The source debit outcome could not be confirmed.
-            // Do not continue with the destination credit.
-
+            // Leave status as DEBIT_PENDING; background worker will check and recover
             return new TransactionResult(
                     false,
-                    "Unable to confirm the source debit. " +
-                            "The transfer was not continued. " +
-                            "Check the source account before retrying.",
+                    "Transfer is being processed. Please check your transaction history shortly.",
                     null,
                     null
             );
         }
 
         if (debitResult == null) {
-
             return new TransactionResult(
                     false,
-                    "Source bank returned no result. " +
-                            "The debit outcome could not be confirmed. " +
-                            "Check the source account before retrying.",
+                    "Transfer is being processed. Please check your transaction history shortly.",
                     null,
                     null
             );
         }
 
         if (!debitResult.isSuccessful()) {
-
+            updateTransferStatus(referenceId, "FAILED", false);
             return new TransactionResult(
                     false,
                     debitResult.getMessage(),
@@ -666,11 +709,23 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             );
         }
 
-        // Credit the destination account
+        // Source debit confirmed
+        updateTransferStatus(referenceId, "DEBITED", false);
+
+        // Trigger a 10s pause only if the transfer description contains "TEST_DELAY"
+        if (description != null && description.toUpperCase().contains("TEST_DELAY")) {
+            System.out.println("[FAULT-TEST] Source debited (" + referenceId + "). Pausing 10s before contacting destination bank...");
+            try {
+                Thread.sleep(10000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        // STEP 3: Credit the destination account
         TransactionResult creditResult;
 
         try {
-
             creditResult = destinationBank.receiveInterbankTransfer(
                     coordinatorKey,
                     destinationIban,
@@ -679,93 +734,237 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                     referenceId,
                     description
             );
-
         } catch (RemoteException e) {
-
-            // The destination bank outcome is unknown.
-            // Do not reverse automatically because the credit may have succeeded.
-
+            // Leave status as DEBITED; background worker will retry credit or reverse
             return new TransactionResult(
                     false,
-                    "Destination bank response is uncertain. " +
-                            "The source account has been debited. " +
-                            "Manual reconciliation is required. Do not retry blindly.",
+                    "Amount debited. The recipient's bank is temporarily unreachable; "
+                            + "the transfer will complete or be refunded automatically.",
                     debitResult.getBalance(),
                     debitResult.getTransaction()
             );
         }
 
         if (creditResult == null) {
-
             return new TransactionResult(
                     false,
-                    "Destination bank returned no result. " +
-                            "The credit outcome could not be confirmed. " +
-                            "The source account has been debited. " +
-                            "Manual reconciliation is required. Do not retry blindly.",
+                    "Amount debited. Confirmation from recipient's bank is pending; "
+                            + "the transfer will complete or be refunded automatically.",
                     debitResult.getBalance(),
                     debitResult.getTransaction()
             );
         }
 
         if (!creditResult.isSuccessful()) {
-
-            // The destination explicitly rejected the transfer.
-            // Compensate the source debit.
+            // Destination explicitly rejected the transfer -> reverse immediately
+            updateTransferStatus(referenceId, "CREDIT_FAILED", false);
 
             try {
+                TransactionResult reversalResult = sourceBank.reverseInterbankTransfer(
+                        coordinatorKey,
+                        referenceId,
+                        "Reversal of failed interbank transfer"
+                );
 
-                TransactionResult reversalResult =
-                        sourceBank.reverseInterbankTransfer(
+                if (reversalResult != null && reversalResult.isSuccessful()) {
+                    updateTransferStatus(referenceId, "REVERSED", false);
+                    return new TransactionResult(
+                            false,
+                            "The transfer was rejected by the recipient's bank (" + creditResult.getMessage() + "). "
+                                    + "The amount has been returned to your account.",
+                            reversalResult.getBalance(),
+                            reversalResult.getTransaction()
+                    );
+                }
+            } catch (RemoteException ignored) {
+                // Background worker will retry reverseInterbankTransfer
+            }
+
+            return new TransactionResult(
+                    false,
+                    "The transfer was rejected by the recipient's bank. "
+                            + "Refund is in progress and will be credited back automatically.",
+                    debitResult.getBalance(),
+                    debitResult.getTransaction()
+            );
+        }
+
+        // Both debit and credit succeeded
+        updateTransferStatus(referenceId, "COMPLETED", false);
+
+        return new TransactionResult(
+                true,
+                "The transfer was completed successfully.",
+                debitResult.getBalance(),
+                debitResult.getTransaction()
+        );
+    }
+
+    // Background worker that resolves incomplete interbank transfers
+    private void recoverPendingTransfers() {
+        String coordinatorKey = System.getenv("INTERBANK_COORDINATOR_KEY");
+        if (coordinatorKey == null || coordinatorKey.isBlank()) {
+            return;
+        }
+
+        String selectSql = """
+            SELECT reference_id, source_bank_id, source_iban,
+                   destination_bank_id, destination_iban,
+                   amount, description, status, retry_count, updated_at
+            FROM interbank_transfers
+            WHERE status IN ('DEBIT_PENDING', 'DEBITED', 'CREDIT_FAILED')
+              AND updated_at < CURRENT_TIMESTAMP - INTERVAL '5 seconds'
+            ORDER BY updated_at ASC
+            LIMIT 20
+            """;
+
+        try (Connection connection = DatabaseConfig.getConnection();
+             PreparedStatement statement = connection.prepareStatement(selectSql);
+             ResultSet rs = statement.executeQuery()) {
+
+            while (rs.next()) {
+                UUID referenceId = rs.getObject("reference_id", UUID.class);
+                String sourceBankId = rs.getString("source_bank_id");
+                String sourceIban = rs.getString("source_iban");
+                String destinationBankId = rs.getString("destination_bank_id");
+                String destinationIban = rs.getString("destination_iban");
+                BigDecimal amount = rs.getBigDecimal("amount");
+                String description = rs.getString("description");
+                String status = rs.getString("status");
+                int retryCount = rs.getInt("retry_count");
+
+                try {
+                    if ("DEBIT_PENDING".equals(status)) {
+                        BankRemote sourceBank = getBankRemote(sourceBankId);
+                        Transaction debitTx = sourceBank.getInterbankTransferStatus(
+                                coordinatorKey, referenceId, "TRANSFER_OUT"
+                        );
+
+                        if (debitTx != null && "COMPLETED".equals(debitTx.getStatus())) {
+                            updateTransferStatus(referenceId, "DEBITED", false);
+                        } else if (retryCount >= MAX_RECOVERY_RETRIES) {
+                            updateTransferStatus(referenceId, "FAILED", false);
+                        } else {
+                            updateTransferStatus(referenceId, "DEBIT_PENDING", true);
+                        }
+
+                    } else if ("DEBITED".equals(status)) {
+                        if (retryCount >= MAX_RECOVERY_RETRIES) {
+                            // Too many failed attempts to reach destination -> trigger refund
+                            updateTransferStatus(referenceId, "CREDIT_FAILED", false);
+                            continue;
+                        }
+
+                        BankRemote destinationBank = getBankRemote(destinationBankId);
+                        TransactionResult creditResult = destinationBank.receiveInterbankTransfer(
+                                coordinatorKey,
+                                destinationIban,
+                                sourceIban,
+                                amount,
+                                referenceId,
+                                description
+                        );
+
+                        if (creditResult != null && creditResult.isSuccessful()) {
+                            updateTransferStatus(referenceId, "COMPLETED", false);
+                        } else if (creditResult != null) {
+                            // Explicit rejection from destination bank
+                            updateTransferStatus(referenceId, "CREDIT_FAILED", false);
+                        } else {
+                            updateTransferStatus(referenceId, "DEBITED", true);
+                        }
+
+                    } else if ("CREDIT_FAILED".equals(status)) {
+                        BankRemote sourceBank = getBankRemote(sourceBankId);
+                        TransactionResult reversalResult = sourceBank.reverseInterbankTransfer(
                                 coordinatorKey,
                                 referenceId,
                                 "Reversal of failed interbank transfer"
                         );
 
-                if (reversalResult != null
-                        && reversalResult.isSuccessful()) {
+                        if (reversalResult != null && reversalResult.isSuccessful()) {
+                            updateTransferStatus(referenceId, "REVERSED", false);
+                        } else {
+                            updateTransferStatus(referenceId, "CREDIT_FAILED", true);
+                        }
+                    }
 
-                    return new TransactionResult(
-                            false,
-                            "Interbank transfer failed. " +
-                                    "The source debit was successfully reversed.",
-                            reversalResult.getBalance(),
-                            reversalResult.getTransaction()
-                    );
+                } catch (RemoteException e) {
+                    // Bank still offline: increment retry_count and try again on next cycle
+                    updateTransferStatus(referenceId, status, true);
                 }
-
-                return new TransactionResult(
-                        false,
-                        "Interbank transfer failed. " +
-                                "The source reversal was unsuccessful. " +
-                                "Manual reconciliation is required.",
-                        debitResult.getBalance(),
-                        debitResult.getTransaction()
-                );
-
-            } catch (RemoteException e) {
-
-                // The compensation outcome could not be confirmed.
-                // Do not retry automatically.
-
-                return new TransactionResult(
-                        false,
-                        "Interbank transfer failed. " +
-                                "The source reversal could not be confirmed. " +
-                                "Manual reconciliation is required.",
-                        debitResult.getBalance(),
-                        debitResult.getTransaction()
-                );
             }
-        }
 
-        // Return the source account transaction and balance
-        return new TransactionResult(
-                true,
-                "Interbank transfer completed successfully.",
-                debitResult.getBalance(),
-                debitResult.getTransaction()
-        );
+        } catch (Exception e) {
+            System.err.println("[RecoveryWorker] Error during recovery cycle: " + e.getMessage());
+        }
+    }
+
+    private void saveTransferState(
+            UUID referenceId,
+            UUID userId,
+            String sourceBankId,
+            UUID sourceAccountId,
+            String sourceIban,
+            String destinationBankId,
+            String destinationIban,
+            BigDecimal amount,
+            String description,
+            String status) throws RemoteException {
+
+        String sql = """
+            INSERT INTO interbank_transfers (
+                reference_id, user_id, source_bank_id, source_account_id,
+                source_iban, destination_bank_id, destination_iban,
+                amount, description, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """;
+
+        try (Connection connection = DatabaseConfig.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+
+            statement.setObject(1, referenceId);
+            statement.setObject(2, userId);
+            statement.setString(3, sourceBankId);
+            statement.setObject(4, sourceAccountId);
+            statement.setString(5, sourceIban);
+            statement.setString(6, destinationBankId);
+            statement.setString(7, destinationIban);
+            statement.setBigDecimal(8, amount);
+            statement.setString(9, description);
+            statement.setString(10, status);
+
+            statement.executeUpdate();
+
+        } catch (SQLException e) {
+            throw new RemoteException("Unable to initialize interbank transfer state.", e);
+        }
+    }
+
+    private void updateTransferStatus(UUID referenceId, String newStatus, boolean incrementRetry) {
+        String sql = incrementRetry
+                ? """
+                  UPDATE interbank_transfers
+                  SET status = ?, retry_count = retry_count + 1, updated_at = CURRENT_TIMESTAMP
+                  WHERE reference_id = ?
+                  """
+                : """
+                  UPDATE interbank_transfers
+                  SET status = ?, updated_at = CURRENT_TIMESTAMP
+                  WHERE reference_id = ?
+                  """;
+
+        try (Connection connection = DatabaseConfig.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+
+            statement.setString(1, newStatus);
+            statement.setObject(2, referenceId);
+            statement.executeUpdate();
+
+        } catch (SQLException e) {
+            System.err.println("[RecoveryWorker] Failed to update status for " + referenceId + ": " + e.getMessage());
+        }
     }
 
     // Stores the information needed to contact a linked bank account
@@ -775,11 +974,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         private final String bankId;
         private final String accessToken;
 
-        private LinkedAccountConnection(
-                UUID accountId,
-                String bankId,
-                String accessToken
-        ) {
+        private LinkedAccountConnection(UUID accountId, String bankId, String accessToken) {
             this.accountId = accountId;
             this.bankId = bankId;
             this.accessToken = accessToken;
@@ -818,7 +1013,6 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                 }
 
                 UUID accountId = resultSet.getObject("external_account_id", UUID.class);
-
                 String bankId = resultSet.getString("bank_id");
                 String encryptedToken = resultSet.getString("encrypted_access_token");
 
@@ -847,7 +1041,6 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
 
         LinkedAccountConnection account = getLinkedAccountConnection(userId, linkedAccountId);
-
         BankRemote bank = getBankRemote(account.bankId);
 
         return bank.getBalance(account.accessToken, account.accountId);
@@ -862,7 +1055,6 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
 
         LinkedAccountConnection account = getLinkedAccountConnection(userId, linkedAccountId);
-
         BankRemote bank = getBankRemote(account.bankId);
 
         return bank.deposit(
@@ -882,7 +1074,6 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
 
         LinkedAccountConnection account = getLinkedAccountConnection(userId, linkedAccountId);
-
         BankRemote bank = getBankRemote(account.bankId);
 
         return bank.withdraw(
@@ -902,7 +1093,6 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
 
         LinkedAccountConnection account = getLinkedAccountConnection(userId, linkedAccountId);
-
         BankRemote bank = getBankRemote(account.bankId);
 
         return bank.getTransactionHistory(

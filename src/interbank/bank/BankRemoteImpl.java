@@ -175,6 +175,12 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
+    // Checks whether the bank server is reachable
+    @Override
+    public boolean ping() throws RemoteException {
+        return true;
+    }
+
     // Returns the identifier of the banking institution
     @Override
     public String getBankId() throws RemoteException {
@@ -842,7 +848,14 @@ public class BankRemoteImpl implements BankRemote {
                 }
 
                 if (sourceBalance.compareTo(amount) < 0) {
-                    throw new RemoteException("Insufficient funds.");
+                    connection.rollback();
+
+                    return new TransactionResult(
+                            false,
+                            "Insufficient funds. Your account balance is not sufficient to complete this transfer.",
+                            sourceBalance,
+                            null
+                    );
                 }
 
                 BigDecimal newBalance = sourceBalance.subtract(amount);
@@ -938,6 +951,42 @@ public class BankRemoteImpl implements BankRemote {
 
         } catch (SQLException | IllegalStateException e) {
             throw new RemoteException("Unable to access bank database.", e);
+        }
+    }
+
+
+    // Retrieves the status of an interbank transfer transaction
+    @Override
+    public Transaction getInterbankTransferStatus(String coordinatorKey, UUID referenceId, String transactionType) throws RemoteException {
+
+        // Verifies that the request comes from the Coordinator
+        validateCoordinatorKey(coordinatorKey);
+
+        // Validates the transaction reference
+        if (referenceId == null) {
+            throw new RemoteException("Invalid transfer reference.");
+        }
+
+        // Allows only interbank transfer transaction types
+        if (!"TRANSFER_OUT".equals(transactionType)
+                && !"TRANSFER_IN".equals(transactionType)
+                && !"TRANSFER_REVERSAL".equals(transactionType)) {
+
+            throw new RemoteException("Invalid transaction type.");
+        }
+
+        try (Connection connection = DatabaseConfig.getConnection()) {
+
+            // Searches for the transaction using its reference and type
+            return findTransactionByReference(
+                    connection,
+                    referenceId,
+                    transactionType
+            );
+
+        } catch (SQLException e) {
+
+            throw new RemoteException("Unable to retrieve the transfer status.", e);
         }
     }
 
@@ -1056,7 +1105,14 @@ public class BankRemoteImpl implements BankRemote {
                 }
 
                 if (currentBalance.compareTo(amount) < 0) {
-                    throw new RemoteException("Insufficient funds.");
+                    connection.rollback();
+
+                    return new TransactionResult(
+                            false,
+                            "Insufficient funds. Your account balance is not sufficient to complete this transfer.",
+                            currentBalance,
+                            null
+                    );
                 }
 
                 String updateSql = """
@@ -1152,7 +1208,6 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-
     // Receives an incoming interbank transfer
     @Override
     public TransactionResult receiveInterbankTransfer(
@@ -1161,8 +1216,7 @@ public class BankRemoteImpl implements BankRemote {
             String sourceIban,
             BigDecimal amount,
             UUID referenceId,
-            String description
-    ) throws RemoteException {
+            String description) throws RemoteException {
 
         validateCoordinatorKey(coordinatorKey);
 
@@ -1172,7 +1226,7 @@ public class BankRemoteImpl implements BankRemote {
 
             return new TransactionResult(
                     false,
-                    "Invalid interbank transfer data.",
+                    "Invalid transfer details.",
                     null,
                     null
             );
@@ -1183,7 +1237,7 @@ public class BankRemoteImpl implements BankRemote {
         } catch (RemoteException e) {
             return new TransactionResult(
                     false,
-                    e.getMessage(),
+                    "The transfer amount is not valid.",
                     null,
                     null
             );
@@ -1192,25 +1246,33 @@ public class BankRemoteImpl implements BankRemote {
         destinationIban = destinationIban.trim().toUpperCase();
         sourceIban = sourceIban.trim().toUpperCase();
 
-        String accountSql = """
-                SELECT account_id, currency, balance
-                FROM bank_accounts
-                WHERE iban = ?
-                  AND active = TRUE
-                FOR UPDATE
-                """;
+        if (destinationIban.equals(sourceIban)) {
+            return new TransactionResult(
+                    false,
+                    "The source and destination accounts must be different.",
+                    null,
+                    null
+            );
+        }
 
         try (Connection connection = DatabaseConfig.getConnection()) {
 
             connection.setAutoCommit(false);
 
             try {
+                // Locks the destination account
+                String accountSql = """
+                    SELECT account_id, currency, balance
+                    FROM bank_accounts
+                    WHERE iban = ?
+                      AND active = TRUE
+                    FOR UPDATE
+                    """;
 
                 UUID destinationAccountId;
                 String currency;
                 BigDecimal currentBalance;
 
-                // Lock the destination account
                 try (PreparedStatement statement =
                              connection.prepareStatement(accountSql)) {
 
@@ -1223,14 +1285,15 @@ public class BankRemoteImpl implements BankRemote {
 
                             return new TransactionResult(
                                     false,
-                                    "Destination account not found or inactive.",
+                                    "The destination account was not found or is inactive.",
                                     null,
                                     null
                             );
                         }
 
                         destinationAccountId = resultSet.getObject(
-                                "account_id", UUID.class
+                                "account_id",
+                                UUID.class
                         );
 
                         currency = resultSet.getString("currency");
@@ -1238,70 +1301,23 @@ public class BankRemoteImpl implements BankRemote {
                     }
                 }
 
-                // Only EUR transfers are supported
                 if (!"EUR".equalsIgnoreCase(currency)) {
                     connection.rollback();
 
                     return new TransactionResult(
                             false,
-                            "Only EUR destination accounts are supported.",
+                            "The destination account does not support EUR transfers.",
                             currentBalance,
                             null
                     );
                 }
 
-                // Check whether this transfer was already received
-                Transaction existing = findTransactionByReference(
-                        connection,
-                        referenceId,
-                        "TRANSFER_IN"
-                );
-
-                if (existing != null) {
-
-                    if (!"COMPLETED".equals(existing.getStatus())
-                            || !existing.getAccountId().equals(destinationAccountId)
-                            || existing.getAmount().compareTo(amount) != 0
-                            || !existing.getCurrency().equals(currency)
-                            || !sourceIban.equalsIgnoreCase(
-                            existing.getCounterpartyIban())) {
-
-                        connection.rollback();
-
-                        return new TransactionResult(
-                                false,
-                                "Transfer reference already used for another operation.",
-                                currentBalance,
-                                null
-                        );
-                    }
-
-                    connection.commit();
-
-                    return new TransactionResult(
-                            true,
-                            "Transfer was already received.",
-                            currentBalance,
-                            existing
-                    );
-                }
-
-                if (sourceIban.equalsIgnoreCase(destinationIban)) {
-                    connection.rollback();
-
-                    return new TransactionResult(
-                            false,
-                            "Source and destination accounts must be different.",
-                            currentBalance,
-                            null
-                    );
-                }
-
+                // Credits the destination account
                 String updateSql = """
-                        UPDATE bank_accounts
-                        SET balance = balance + ?
-                        WHERE account_id = ?
-                        """;
+                    UPDATE bank_accounts
+                    SET balance = balance + ?
+                    WHERE account_id = ?
+                    """;
 
                 try (PreparedStatement statement =
                              connection.prepareStatement(updateSql)) {
@@ -1309,23 +1325,29 @@ public class BankRemoteImpl implements BankRemote {
                     statement.setBigDecimal(1, amount);
                     statement.setObject(2, destinationAccountId);
 
-                    int updatedRows = statement.executeUpdate();
-
-                    if (updatedRows != 1) {
-                        throw new SQLException(
-                                "Unable to credit destination account."
-                        );
+                    if (statement.executeUpdate() != 1) {
+                        throw new SQLException("Unable to update destination balance.");
                     }
                 }
 
+                // Records the incoming transfer only if it does not already exist
                 String transactionSql = """
-                        INSERT INTO transactions (
-                            account_id, type, amount, currency, status,
-                            counterparty_iban, reference_id, description
-                        )
-                        VALUES (?, 'TRANSFER_IN', ?, ?, 'COMPLETED', ?, ?, ?)
-                        RETURNING transaction_id, created_at
-                        """;
+                    INSERT INTO transactions (
+                        account_id,
+                        type,
+                        amount,
+                        currency,
+                        status,
+                        counterparty_iban,
+                        reference_id,
+                        description
+                    )
+                    VALUES (?, 'TRANSFER_IN', ?, ?, 'COMPLETED', ?, ?, ?)
+                    ON CONFLICT (reference_id, type)
+                    WHERE reference_id IS NOT NULL
+                    DO NOTHING
+                    RETURNING transaction_id, created_at
+                    """;
 
                 UUID transactionId;
                 Timestamp createdAt;
@@ -1342,10 +1364,108 @@ public class BankRemoteImpl implements BankRemote {
 
                     try (ResultSet resultSet = statement.executeQuery()) {
 
-                        resultSet.next();
+                        if (!resultSet.next()) {
+                            // This reference was already used.
+                            // Rollback also cancels the balance update above.
+                            connection.rollback();
+
+                            try (Connection checkConnection =
+                                         DatabaseConfig.getConnection()) {
+
+                                String existingSql = """
+                                    SELECT account_id, amount, currency,
+                                           counterparty_iban
+                                    FROM transactions
+                                    WHERE reference_id = ?
+                                      AND type = 'TRANSFER_IN'
+                                      AND status = 'COMPLETED'
+                                    """;
+
+                                try (PreparedStatement checkStatement =
+                                             checkConnection.prepareStatement(existingSql)) {
+
+                                    checkStatement.setObject(1, referenceId);
+
+                                    try (ResultSet existingResult =
+                                                 checkStatement.executeQuery()) {
+
+                                        if (!existingResult.next()) {
+                                            return new TransactionResult(
+                                                    false,
+                                                    "The transfer could not be confirmed.",
+                                                    null,
+                                                    null
+                                            );
+                                        }
+
+                                        boolean sameOperation =
+                                                destinationAccountId.equals(
+                                                        existingResult.getObject(
+                                                                "account_id",
+                                                                UUID.class
+                                                        ))
+                                                        && amount.compareTo(
+                                                        existingResult.getBigDecimal("amount")
+                                                ) == 0
+                                                        && "EUR".equalsIgnoreCase(
+                                                        existingResult.getString("currency")
+                                                )
+                                                        && sourceIban.equalsIgnoreCase(
+                                                        existingResult.getString("counterparty_iban")
+                                                );
+
+                                        if (!sameOperation) {
+                                            return new TransactionResult(
+                                                    false,
+                                                    "This transfer reference has already been used.",
+                                                    null,
+                                                    null
+                                            );
+                                        }
+                                    }
+                                }
+
+                                Transaction existingTransaction =
+                                        findTransactionByReference(
+                                                checkConnection,
+                                                referenceId,
+                                                "TRANSFER_IN"
+                                        );
+
+                                BigDecimal balance = null;
+
+                                String balanceSql = """
+                                    SELECT balance
+                                    FROM bank_accounts
+                                    WHERE account_id = ?
+                                    """;
+
+                                try (PreparedStatement balanceStatement =
+                                             checkConnection.prepareStatement(balanceSql)) {
+
+                                    balanceStatement.setObject(1, destinationAccountId);
+
+                                    try (ResultSet balanceResult =
+                                                 balanceStatement.executeQuery()) {
+
+                                        if (balanceResult.next()) {
+                                            balance = balanceResult.getBigDecimal("balance");
+                                        }
+                                    }
+                                }
+
+                                return new TransactionResult(
+                                        true,
+                                        "This transfer has already been received.",
+                                        balance,
+                                        existingTransaction
+                                );
+                            }
+                        }
 
                         transactionId = resultSet.getObject(
-                                "transaction_id", UUID.class
+                                "transaction_id",
+                                UUID.class
                         );
 
                         createdAt = resultSet.getTimestamp("created_at");
@@ -1369,25 +1489,19 @@ public class BankRemoteImpl implements BankRemote {
 
                 return new TransactionResult(
                         true,
-                        "Interbank credit completed successfully.",
+                        "The transfer was received successfully.",
                         currentBalance.add(amount),
                         transaction
                 );
 
             } catch (SQLException e) {
-
                 connection.rollback();
-
-                throw new RemoteException(
-                        "Unable to credit destination account.",
-                        e
-                );
+                throw e;
             }
 
         } catch (SQLException | IllegalStateException e) {
-
             throw new RemoteException(
-                    "Unable to access bank database.",
+                    "Unable to process the incoming transfer.",
                     e
             );
         }

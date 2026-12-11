@@ -10,6 +10,8 @@ import java.rmi.server.UnicastRemoteObject;
 // Starts the InterBank coordinator and registers its remote service
 public class CoordinatorServer {
 
+    // Keep a strong static reference so the Garbage Collector never collects the remote object
+    private static CoordinatorRemoteImpl implementation;
     private static final int REGISTRY_PORT = 1099;
     private static final int COORDINATOR_PORT = 1100;
 
@@ -25,7 +27,7 @@ public class CoordinatorServer {
             Registry registry = LocateRegistry.createRegistry(REGISTRY_PORT);
 
             // Creates and exports the coordinator implementation
-            CoordinatorRemoteImpl implementation = new CoordinatorRemoteImpl();
+            implementation = new CoordinatorRemoteImpl();
 
             CoordinatorRemote coordinator = (CoordinatorRemote) UnicastRemoteObject.exportObject(implementation, COORDINATOR_PORT);
 
