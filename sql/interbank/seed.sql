@@ -45,4 +45,15 @@ VALUES (
         'localhost',
         1103,
         'BankService_BPM'
+    ),
+    (
+        'MPS',
+        'Monte dei Paschi di Siena',
+        'PASCITMMXXX',
+        '01030',
+        '66320',
+        'IT',
+        'localhost',
+        1104,
+        'BankService_MPS'
     );

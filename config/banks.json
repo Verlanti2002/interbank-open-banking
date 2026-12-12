@@ -33,6 +33,17 @@
       "host": "localhost",
       "rmiPort": 1103,
       "serviceName": "BankService_BPM"
+    },
+    {
+      "bankId": "MPS",
+      "bankName": "Monte dei Paschi di Siena",
+      "bic": "PASCITMMXXX",
+      "abi": "01030",
+      "cab": "66320",
+      "countryCode": "IT",
+      "host": "localhost",
+      "rmiPort": 1104,
+      "serviceName": "BankService_MPS"
     }
   ]
 }

@@ -1,23 +1,24 @@
-
 #!/bin/bash
 
+# Stop the script immediately if any command fails
 set -e
 
+# Move to the project root folder regardless of where the script is called from
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
-# Checks the bank identifier
+# Make sure the user passed exactly one bank identifier
 if [ "$#" -ne 1 ]; then
     echo "Usage: ./scripts/run-bank.sh <UNICREDIT|ISP|BPM>"
     exit 1
 fi
 
-# Loads environment variables
+# Load database passwords and secret keys from the .env file
 set -a
 source .env
 set +a
 
-# Configures the selected banking institution
+# Set database credentials and RMI settings based on the chosen bank
 case "$1" in
 
     UNICREDIT)
@@ -47,14 +48,23 @@ case "$1" in
         SERVICE_NAME="BankService_BPM"
         ;;
 
+    MPS)
+        BANK_NAME="Monte dei Paschi di Siena"
+        DB_NAME="mps_db"
+        DB_USER="mps_app"
+        DB_PASSWORD="$MPS_DB_PASSWORD"
+        RMI_PORT=1104
+        SERVICE_NAME="BankService_MPS"
+            ;;
+
     *)
         echo "Unknown bank: $1"
-        echo "Available banks: UNICREDIT, ISP, BPM"
+        echo "Available banks: UNICREDIT, ISP, BPM, MPS"
         exit 1
         ;;
 esac
 
-# Starts the selected banking institution server
+# Pass database connection details as environment variables and start the Java bank server
 exec env \
     DB_URL="jdbc:postgresql://127.0.0.1:5432/$DB_NAME" \
     DB_USER="$DB_USER" \
