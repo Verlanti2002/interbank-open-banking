@@ -1,4 +1,3 @@
-
 package interbank.config;
 
 import java.sql.Connection;
@@ -6,13 +5,23 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 
-// Tests the connection to the configured PostgreSQL database
+/**
+ * Standalone diagnostic tool to verify that PostgreSQL is reachable
+ * and that the configured environment variables point to the expected database and user.
+ */
 public class DatabaseConnectionTest {
 
+    /**
+     * Connects to the database using {@link DatabaseConfig#getConnection()} and prints
+     * the active database name and user role.
+     *
+     * @param args command-line arguments (not used)
+     */
     public static void main(String[] args) {
 
         System.out.println("Testing PostgreSQL connection...");
 
+        // Try-with-resources ensures Connection, Statement, and ResultSet are closed automatically
         try (Connection connection = DatabaseConfig.getConnection();
              Statement statement = connection.createStatement();
              ResultSet resultSet = statement.executeQuery("SELECT current_database(), current_user")) {

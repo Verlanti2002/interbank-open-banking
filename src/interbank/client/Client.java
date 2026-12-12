@@ -1,24 +1,29 @@
 package interbank.client;
 
 import interbank.interfaces.CoordinatorRemote;
-import interbank.model.BankIntegrationResult;
 import interbank.model.BankAccountInfo;
+import interbank.model.BankInfo;
+import interbank.model.BankIntegrationResult;
 import interbank.model.LinkedAccountInfo;
 import interbank.model.Transaction;
 import interbank.model.TransactionResult;
-import interbank.model.BankInfo;
 
+import java.io.Console;
 import java.math.BigDecimal;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
-
 import java.sql.Timestamp;
 import java.util.List;
 import java.util.Scanner;
 import java.util.UUID;
-import java.io.Console;
 
-// Represents the InterBank application client
+/**
+ * Command-line client application for the InterBank Open Banking platform.
+ * <p>
+ * Allows users to register, authenticate, link external bank accounts, and
+ * perform banking operations (balance checks, deposits, withdrawals, history,
+ * and transfers) by communicating with the central coordinator via Java RMI.
+ */
 public class Client {
 
     private static final String HOST = "127.0.0.1";
@@ -27,10 +32,16 @@ public class Client {
 
     private static final Scanner scanner = new Scanner(System.in);
 
+    /**
+     * Entry point of the InterBank CLI client.
+     * Verifies that the central coordinator is reachable and opens the main menu.
+     *
+     * @param args command-line arguments (not used)
+     */
     public static void main(String[] args) {
 
         try {
-            // Verify initial connection to the InterBank coordinator
+            // Check that the coordinator RMI service is up before showing the menu
             getCoordinator();
 
             System.out.println("Welcome to InterBank!");
@@ -43,13 +54,21 @@ public class Client {
         }
     }
 
-    // Retrieves a fresh remote reference to the Coordinator
+    /**
+     * Looks up a fresh remote stub for the central coordinator from the RMI registry.
+     * Performing a lookup per operation ensures automatic recovery if the coordinator restarts.
+     *
+     * @return a remote reference to {@link CoordinatorRemote}
+     * @throws Exception if the registry or coordinator service cannot be reached
+     */
     private static CoordinatorRemote getCoordinator() throws Exception {
         Registry registry = LocateRegistry.getRegistry(HOST, PORT);
         return (CoordinatorRemote) registry.lookup(SERVICE_NAME);
     }
 
-    // Displays the initial application menu
+    /**
+     * Displays the initial unauthenticated menu (Register, Login, Exit).
+     */
     private static void showMainMenu() {
 
         boolean running = true;
@@ -86,18 +105,21 @@ public class Client {
         }
     }
 
-    // Registers a new InterBank user
+    /**
+     * Prompts the user for username and password to create a new InterBank account,
+     * then redirects directly to the login prompt on success.
+     */
     private static void register() {
 
         System.out.println("\n========== Registration ==========");
 
-        System.out.print("Insert your email: ");
-        String email = scanner.nextLine();
+        System.out.print("Choose a username: ");
+        String username = scanner.nextLine();
 
         String password = readPassword("Choose a password: ");
 
         try {
-            getCoordinator().registerUser(email, password);
+            getCoordinator().registerUser(username, password);
 
             System.out.println("Registration completed successfully!");
             System.out.println("\nPlease log in to continue.");
@@ -110,18 +132,20 @@ public class Client {
         }
     }
 
-    // Authenticates an existing InterBank user
+    /**
+     * Authenticates an existing InterBank user and opens their personal dashboard.
+     */
     private static void login() {
 
         System.out.println("\n========== Login ==========");
 
-        System.out.print("Email: ");
-        String email = scanner.nextLine();
+        System.out.print("Username: ");
+        String username = scanner.nextLine();
 
         String password = readPassword("Password: ");
 
         try {
-            UUID userId = getCoordinator().loginUser(email, password);
+            UUID userId = getCoordinator().loginUser(username, password);
 
             if (userId == null) {
                 System.out.println("Login failed.");
@@ -138,7 +162,13 @@ public class Client {
         }
     }
 
-    // Reads a password from the terminal
+    /**
+     * Reads a password securely without echoing characters when a real terminal console
+     * is available, falling back to standard input inside IDEs.
+     *
+     * @param prompt the message printed before reading input
+     * @return the entered password string
+     */
     private static String readPassword(String prompt) {
 
         Console console = System.console();
@@ -152,16 +182,22 @@ public class Client {
 
             String result = new String(password);
 
+            // Overwrite the character array in memory for security
             java.util.Arrays.fill(password, '\0');
 
             return result;
         }
 
+        // Fallback when running inside an IDE console where System.console() is null
         System.out.print(prompt);
         return scanner.nextLine();
     }
 
-    // Displays the dashboard after a successful login
+    /**
+     * Displays the authenticated user dashboard to link new banks or manage existing accounts.
+     *
+     * @param userId the unique identifier of the logged-in InterBank user
+     */
     private static void showDashboard(UUID userId) {
 
         boolean loggedIn = true;
@@ -198,7 +234,12 @@ public class Client {
         }
     }
 
-    // Handles the bank integration menu
+    /**
+     * Lists available banks not yet linked by the user, collects their bank credentials,
+     * and imports their external accounts into InterBank.
+     *
+     * @param userId the unique identifier of the logged-in user
+     */
     private static void integrateBank(UUID userId) {
 
         System.out.println("\n========== Integrate a Bank ==========");
@@ -249,6 +290,7 @@ public class Client {
 
             String bankPassword = readPassword("Password: ");
 
+            // Authenticate with the remote bank via the coordinator and store linked accounts
             BankIntegrationResult result = getCoordinator().integrateBank(userId, bankId, clientCode, bankPassword);
 
             if (result == null || result.getAccounts() == null) {
@@ -281,7 +323,12 @@ public class Client {
         }
     }
 
-    // Handles linked bank accounts
+    /**
+     * Displays all bank accounts linked to the user along with token validity
+     * and live bank server reachability status, allowing the user to select one.
+     *
+     * @param userId the unique identifier of the logged-in user
+     */
     private static void manageAccounts(UUID userId) {
 
         System.out.println("\n========== Manage Accounts ==========");
@@ -306,14 +353,14 @@ public class Client {
                 System.out.println("   Currency: " + account.getCurrency());
                 System.out.println("   Opened at: " + account.getOpenedAt());
 
-                // Check bank connection validity
+                // Check whether the stored bank access token is still valid
                 if (isConnectionExpired(account.getTokenExpiresAt())) {
                     System.out.println("   Bank connection: Re-authentication required");
                 } else {
                     System.out.println("   Bank connection: Connected");
                 }
 
-                // Check actual bank server availability
+                // Ping the remote bank server through the coordinator to show live status
                 try {
                     getCoordinator().isBankOnline(userId, account.getLinkedAccountId());
                     System.out.println("   Bank server: Online");
@@ -347,18 +394,14 @@ public class Client {
 
             LinkedAccountInfo selectedAccount = accounts.get(selected - 1);
 
-            // Check whether the selected bank server is available
+            // Prevent opening the operations menu if the bank server is currently down
             try {
                 if (!getCoordinator().isBankOnline(userId, selectedAccount.getLinkedAccountId())) {
-
-                    System.out.println("\nThe selected bank is currently unavailable.\n" + "Please try again later.");
-
+                    System.out.println("\nThe selected bank is currently unavailable.\nPlease try again later.");
                     return;
                 }
-
             } catch (Exception e) {
-
-                System.out.println("\nThe selected bank is currently unavailable.\n" + "Please try again later.");
+                System.out.println("\nThe selected bank is currently unavailable.\nPlease try again later.");
                 return;
             }
 
@@ -370,13 +413,22 @@ public class Client {
         }
     }
 
-    // Checks whether a bank connection has expired
+    /**
+     * Checks whether a bank access token expiration timestamp is null or in the past.
+     *
+     * @param expirationDate the token expiration timestamp
+     * @return {@code true} if the connection has expired, {@code false} otherwise
+     */
     private static boolean isConnectionExpired(Timestamp expirationDate) {
-
         return expirationDate == null || expirationDate.before(new Timestamp(System.currentTimeMillis()));
     }
 
-    // Displays account details and available operations
+    /**
+     * Displays the banking operations menu for a specific linked account.
+     *
+     * @param userId  the unique identifier of the logged-in user
+     * @param account the selected linked bank account
+     */
     private static void showAccountDetails(UUID userId, LinkedAccountInfo account) {
 
         if (isConnectionExpired(account.getTokenExpiresAt())) {
@@ -434,7 +486,12 @@ public class Client {
         }
     }
 
-    // Displays the current account balance
+    /**
+     * Fetches and prints the live balance of the selected bank account.
+     *
+     * @param userId  the unique identifier of the logged-in user
+     * @param account the selected linked bank account
+     */
     private static void viewBalance(UUID userId, LinkedAccountInfo account) {
 
         System.out.println("\n========== Account Balance ==========");
@@ -451,7 +508,12 @@ public class Client {
         }
     }
 
-    // Deposits money into the selected account
+    /**
+     * Prompts for an amount and deposits funds into the selected bank account.
+     *
+     * @param userId  the unique identifier of the logged-in user
+     * @param account the selected linked bank account
+     */
     private static void deposit(UUID userId, LinkedAccountInfo account) {
 
         System.out.println("\n========== Deposit ==========");
@@ -478,7 +540,12 @@ public class Client {
         }
     }
 
-    // Withdraws money from the selected account
+    /**
+     * Prompts for an amount and withdraws funds from the selected bank account.
+     *
+     * @param userId  the unique identifier of the logged-in user
+     * @param account the selected linked bank account
+     */
     private static void withdraw(UUID userId, LinkedAccountInfo account) {
 
         System.out.println("\n========== Withdrawal ==========");
@@ -505,7 +572,13 @@ public class Client {
         }
     }
 
-    // Transfers money from the selected account
+    /**
+     * Prompts for destination IBAN, amount, and description to execute
+     * an intra-bank or interbank transfer.
+     *
+     * @param userId  the unique identifier of the logged-in user
+     * @param account the source linked bank account
+     */
     private static void transfer(UUID userId, LinkedAccountInfo account) {
 
         System.out.println("\n========== Bank Transfer ==========");
@@ -539,7 +612,12 @@ public class Client {
         }
     }
 
-    // Retrieves and displays the account transaction history
+    /**
+     * Fetches and displays the chronological list of transactions for the selected account.
+     *
+     * @param userId  the unique identifier of the logged-in user
+     * @param account the selected linked bank account
+     */
     private static void showTransactionHistory(UUID userId, LinkedAccountInfo account) {
 
         System.out.println("\n========== Transaction History ==========");
@@ -584,16 +662,23 @@ public class Client {
         }
     }
 
-    // Reads and validates a monetary amount
+    /**
+     * Reads a monetary amount from standard input, normalizes commas to dots,
+     * and checks that it is positive with at most two decimal places.
+     *
+     * @return a validated {@link BigDecimal}, or {@code null} if input is invalid
+     */
     private static BigDecimal readAmount() {
 
         System.out.print("Amount: ");
 
+        // Allow both comma and dot decimal separators
         String input = scanner.nextLine().trim().replace(',', '.');
 
         try {
             BigDecimal amount = new BigDecimal(input);
 
+            // Check positive value, max 2 decimal places, and max 17 integer digits
             if (amount.compareTo(BigDecimal.ZERO) <= 0
                     || amount.stripTrailingZeros().scale() > 2
                     || amount.precision() - amount.scale() > 17) {
@@ -610,7 +695,12 @@ public class Client {
         }
     }
 
-    // Displays the result of a banking transaction
+    /**
+     * Prints the outcome message of a completed or rejected banking transaction.
+     *
+     * @param result   the transaction result returned by the coordinator
+     * @param currency the account currency code
+     */
     private static void printTransactionResult(TransactionResult result, String currency) {
 
         if (result == null) {
@@ -626,13 +716,21 @@ public class Client {
         }
     }
 
-    // Extracts a clean, user-friendly message from RMI exceptions
+    /**
+     * Unwraps nested RMI {@code ServerException} wrappers to extract the root cause
+     * message, returning a clean message suitable for end users.
+     *
+     * @param e the caught exception
+     * @return a human-readable error description
+     */
     private static String extractErrorMessage(Exception e) {
+        // Walk down the cause chain to find the original exception thrown by the server
         Throwable cause = e;
         while (cause.getCause() != null) {
             cause = cause.getCause();
         }
 
+        // Replace low-level network exceptions with a friendly message
         if (cause instanceof java.rmi.ConnectException
                 || cause instanceof java.rmi.NoSuchObjectException
                 || cause instanceof java.io.EOFException) {

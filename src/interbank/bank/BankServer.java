@@ -6,14 +6,28 @@ import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
 import java.rmi.server.UnicastRemoteObject;
 
-// Starts a banking institution server and registers its remote service
+/**
+ * Entry point for a standalone banking institution RMI server.
+ * <p>
+ * Creates a dedicated RMI registry on the bank's configured port (e.g., 1101, 1102, 1103),
+ * exports the {@link BankRemoteImpl} service, and binds it so the central coordinator
+ * can reach this bank independently of other nodes.
+ */
 public class BankServer {
 
     private static final String SERVER_HOST = "127.0.0.1";
 
-    // Keep a strong static reference so the Garbage Collector never collects the remote object
+    /**
+     * Strong static reference to the remote implementation to prevent
+     * Java's Garbage Collector from reclaiming the exported RMI object.
+     */
     private static BankRemoteImpl implementation;
 
+    /**
+     * Starts the bank RMI server using command-line configuration arguments.
+     *
+     * @param args expected arguments: {@code <bankId> <bankName> <rmiPort> <serviceName>}
+     */
     public static void main(String[] args) {
 
         if (args.length != 4) {
@@ -35,23 +49,22 @@ public class BankServer {
         String serviceName = args[3];
 
         try {
-            // Configures the hostname advertised by the RMI server
+            // Ensure RMI stubs advertise the local loopback IP address
             System.setProperty("java.rmi.server.hostname", SERVER_HOST);
 
-            // Creates a dedicated RMI registry for this bank on its own port
+            // Start a dedicated RMI registry on this bank's port so coordinator crashes do not affect it
             Registry registry = LocateRegistry.createRegistry(rmiPort);
 
-            // Creates and exports the bank implementation
+            // Instantiate and export the remote bank object on the same TCP port
             implementation = new BankRemoteImpl(bankId, bankName);
-
             BankRemote bank = (BankRemote) UnicastRemoteObject.exportObject(implementation, rmiPort);
 
-            // Registers the bank service
+            // Bind the remote stub in the local registry
             registry.rebind(serviceName, bank);
 
             System.out.println(bankName + " server started successfully!");
             System.out.println("Bank ID: " + bankId);
-            System.out.println("RMI Registry & Object port: " + rmiPort);
+            System.out.println("RMI Registry: " + rmiPort);
             System.out.println("Service name: " + serviceName);
 
         } catch (Exception e) {

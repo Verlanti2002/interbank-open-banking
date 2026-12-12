@@ -5,49 +5,56 @@ import interbank.interfaces.BankRemote;
 import interbank.interfaces.CoordinatorRemote;
 import interbank.model.BankAccountInfo;
 import interbank.model.BankAuthenticationResult;
+import interbank.model.BankInfo;
 import interbank.model.BankIntegrationResult;
 import interbank.model.LinkedAccountInfo;
 import interbank.model.Transaction;
 import interbank.model.TransactionResult;
-import interbank.model.BankInfo;
-
 import interbank.security.PasswordHasher;
 import interbank.security.TokenEncryption;
 
+import java.math.BigDecimal;
 import java.rmi.NotBoundException;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
-
 import java.security.GeneralSecurityException;
-
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.math.BigDecimal;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
-// Implements the remote operations exposed by the InterBank coordinator
+/**
+ * Central coordinator implementation for the InterBank Open Banking platform.
+ * <p>
+ * Manages platform user registration and login, encrypted bank token storage,
+ * routing of account queries to external bank RMI servers, and fault-tolerant
+ * interbank transfers using an orchestrated Saga pattern with background recovery.
+ */
 public class CoordinatorRemoteImpl implements CoordinatorRemote {
 
     private static final int MAX_RECOVERY_RETRIES = 5;
     private final ScheduledExecutorService recoveryScheduler;
 
+    /**
+     * Initializes the coordinator and starts a background daemon thread that
+     * periodically checks for and resolves incomplete interbank transfers.
+     */
     public CoordinatorRemoteImpl() {
+        // Use a daemon thread so it does not prevent the JVM from shutting down cleanly
         this.recoveryScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "interbank-recovery-worker");
             t.setDaemon(true);
             return t;
         });
 
-        // Runs recovery every 10 seconds starting 5 seconds after boot
+        // Run the recovery check 5 seconds after startup, then every 10 seconds
         this.recoveryScheduler.scheduleWithFixedDelay(
                 this::recoverPendingTransfers,
                 5,
@@ -56,10 +63,16 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         );
     }
 
-    // Checks whether the bank server associated with a linked account is reachable
+    /**
+     * Verifies whether the external bank server owning a linked account is currently reachable.
+     *
+     * @param userId          the InterBank user ID
+     * @param linkedAccountId the linked account ID to check
+     * @return {@code true} if the bank server responds to {@code ping()}
+     * @throws RemoteException if the account does not exist or the bank server is unreachable
+     */
     @Override
-    public boolean isBankOnline(UUID userId, UUID linkedAccountId)
-            throws RemoteException {
+    public boolean isBankOnline(UUID userId, UUID linkedAccountId) throws RemoteException {
 
         if (userId == null || linkedAccountId == null) {
             throw new RemoteException("Invalid linked account.");
@@ -91,7 +104,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
 
                 String bankId = resultSet.getString("bank_id");
 
-                // getBankRemote also performs the ping check
+                // getBankRemote looks up the stub and verifies reachability with ping()
                 getBankRemote(bankId);
 
                 return true;
@@ -102,17 +115,26 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
+    /**
+     * Registers a new user on the InterBank platform by hashing their password
+     * with PBKDF2-HMAC-SHA256 and a random salt before storing it.
+     *
+     * @param username    the user's username (must be unique)
+     * @param password the chosen plain-text password (at least 8 characters)
+     * @throws RemoteException if input validation fails or the username is already taken
+     */
     @Override
-    public void registerUser(String email, String password) throws RemoteException {
+    public void registerUser(String username, String password) throws RemoteException {
 
-        if (email == null || email.isBlank()) {
-            throw new RemoteException("Email cannot be empty.");
+        if (username == null || username.isBlank()) {
+            throw new RemoteException("Username cannot be empty.");
         }
 
         if (password == null || password.length() < 8) {
             throw new RemoteException("Password must contain at least 8 characters.");
         }
 
+        // Generate a unique random salt and derive the password hash
         String salt = PasswordHasher.generateSalt();
         int iterations = PasswordHasher.getIterations();
 
@@ -127,7 +149,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         String sql = """
             INSERT INTO users (
                 user_id,
-                email,
+                username,
                 password_hash,
                 password_salt,
                 iterations
@@ -139,7 +161,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
              PreparedStatement statement = connection.prepareStatement(sql)) {
 
             statement.setObject(1, UUID.randomUUID());
-            statement.setString(2, email.trim());
+            statement.setString(2, username.trim());
             statement.setString(3, passwordHash);
             statement.setString(4, salt);
             statement.setInt(5, iterations);
@@ -147,36 +169,45 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             statement.executeUpdate();
 
         } catch (SQLException e) {
+            // PostgreSQL SQLState 23505 means a UNIQUE constraint (username) was violated
             if ("23505".equals(e.getSQLState())) {
-                throw new RemoteException("Email already exists.");
+                throw new RemoteException("Username already exists.");
             }
 
             throw new RemoteException("Unable to register user.", e);
         }
     }
 
+    /**
+     * Authenticates an InterBank user with username and password.
+     *
+     * @param username    the registered username
+     * @param password the plain-text password
+     * @return the user's {@link UUID} on successful authentication
+     * @throws RemoteException if credentials do not match or database access fails
+     */
     @Override
-    public UUID loginUser(String email, String password) throws RemoteException {
+    public UUID loginUser(String username, String password) throws RemoteException {
 
-        if (email == null || email.isBlank() || password == null) {
-            throw new RemoteException("Invalid email or password.");
+        if (username == null || username.isBlank() || password == null) {
+            throw new RemoteException("Invalid username or password.");
         }
 
         String sql = """
             SELECT user_id, password_hash, password_salt, iterations
             FROM users
-            WHERE email = ?
+            WHERE username = ?
             """;
 
         try (Connection connection = DatabaseConfig.getConnection();
              PreparedStatement statement = connection.prepareStatement(sql)) {
 
-            statement.setString(1, email.trim());
+            statement.setString(1, username.trim());
 
             try (ResultSet result = statement.executeQuery()) {
 
                 if (!result.next()) {
-                    throw new RemoteException("Invalid email or password.");
+                    throw new RemoteException("Invalid username or password.");
                 }
 
                 UUID userId = result.getObject("user_id", UUID.class);
@@ -187,7 +218,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                 boolean valid = PasswordHasher.verifyPassword(password, passwordSalt, passwordHash, iterations);
 
                 if (!valid) {
-                    throw new RemoteException("Invalid email or password.");
+                    throw new RemoteException("Invalid username or password.");
                 }
 
                 return userId;
@@ -198,7 +229,14 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
-    // Retrieves enabled banks not yet integrated by the user
+    /**
+     * Returns all enabled banks that the user has not yet connected (or whose previous
+     * connection has expired or been revoked).
+     *
+     * @param userId the InterBank user ID
+     * @return a list of available {@link BankInfo} entries
+     * @throws RemoteException if the user ID is null or a database error occurs
+     */
     @Override
     public List<BankInfo> getAvailableBanks(UUID userId) throws RemoteException {
 
@@ -250,7 +288,15 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         return banks;
     }
 
-    // Retrieves and checks the remote service of a banking institution
+    /**
+     * Resolves a remote {@link BankRemote} stub from the bank's dedicated RMI registry
+     * using the host, port, and service name configured in the {@code banks} table,
+     * then checks that the bank server is online via {@code ping()}.
+     *
+     * @param bankId the bank identifier (e.g., "UNICREDIT")
+     * @return a live {@link BankRemote} stub
+     * @throws RemoteException if the bank is disabled, unbound, or offline
+     */
     private BankRemote getBankRemote(String bankId) throws RemoteException {
 
         String sql = """
@@ -268,11 +314,10 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             try (ResultSet resultSet = statement.executeQuery()) {
 
                 if (!resultSet.next()) {
-                    throw new RemoteException(
-                            "Bank not found or disabled: " + bankId
-                    );
+                    throw new RemoteException("Bank not found or disabled: " + bankId);
                 }
 
+                // Connect to this bank's isolated RMI registry
                 Registry registry = LocateRegistry.getRegistry(
                         resultSet.getString("host"),
                         resultSet.getInt("rmi_port")
@@ -282,11 +327,9 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                         resultSet.getString("service_name")
                 );
 
-                // Verify that the actual bank server is reachable
+                // Verify that the bank server actually responds
                 if (!bank.ping()) {
-                    throw new RemoteException(
-                            "The bank server is currently unavailable: " + bankId
-                    );
+                    throw new RemoteException("The bank server is currently unavailable: " + bankId);
                 }
 
                 return bank;
@@ -297,7 +340,18 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
-    // Authenticates a bank customer and links their accounts to InterBank
+    /**
+     * Authenticates the user against an external bank, encrypts the returned bank
+     * access token with AES-GCM, and saves the bank connection and linked accounts
+     * in the InterBank database.
+     *
+     * @param userId       the InterBank user ID
+     * @param bankId       the target bank identifier
+     * @param clientCode   the customer's bank login code
+     * @param bankPassword the customer's bank password
+     * @return a {@link BankIntegrationResult} listing the newly linked accounts
+     * @throws RemoteException if authentication fails or the bank is already linked
+     */
     @Override
     public BankIntegrationResult integrateBank(UUID userId, String bankId, String clientCode, String bankPassword) throws RemoteException {
 
@@ -308,8 +362,8 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             throw new RemoteException("Invalid bank integration data.");
         }
 
+        // Step 1: Authenticate with the remote bank server to obtain a temporary access token
         BankRemote bank = getBankRemote(bankId);
-
         BankAuthenticationResult authentication = bank.authenticateCustomer(clientCode, bankPassword);
 
         if (authentication == null
@@ -320,6 +374,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             throw new RemoteException("Bank authentication returned no usable accounts.");
         }
 
+        // Step 2: Encrypt the plain-text bank token before storing it in the coordinator DB
         String encryptedToken;
 
         try {
@@ -330,6 +385,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
 
         String bankName = bank.getBankName();
 
+        // Mark any expired connection for the same bank as revoked so a new one can be created
         String expireOldConnectionsSql = """
                 UPDATE bank_connections
                 SET revoked_at = CURRENT_TIMESTAMP
@@ -362,6 +418,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                 VALUES (?, ?, ?, ?, ?, ?)
                 """;
 
+        // Step 3: Save the connection and all retrieved accounts atomically
         try (Connection connection = DatabaseConfig.getConnection()) {
 
             connection.setAutoCommit(false);
@@ -428,7 +485,13 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
-    // Retrieves all bank accounts linked to an InterBank user
+    /**
+     * Retrieves all active linked bank accounts belonging to a user.
+     *
+     * @param userId the InterBank user ID
+     * @return a list of {@link LinkedAccountInfo} objects
+     * @throws RemoteException if the user ID is invalid or a database error occurs
+     */
     @Override
     public List<LinkedAccountInfo> getLinkedAccounts(UUID userId) throws RemoteException {
 
@@ -493,7 +556,19 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
-    // Executes an intra-bank or interbank transfer using Saga persistence
+    /**
+     * Executes either an intra-bank transfer (delegated directly to the single bank)
+     * or an interbank transfer across two different banks using an orchestrated Saga
+     * with persistent state tracking and automatic failure recovery.
+     *
+     * @param userId          the InterBank user initiating the transfer
+     * @param linkedAccountId the sender's linked account ID
+     * @param destinationIban the recipient's Italian IBAN
+     * @param amount          the positive EUR amount to transfer
+     * @param description     optional payment reference
+     * @return a {@link TransactionResult} describing the outcome
+     * @throws RemoteException if validation fails or the transfer cannot be initiated
+     */
     @Override
     public TransactionResult transfer(UUID userId, UUID linkedAccountId, String destinationIban, BigDecimal amount, String description) throws RemoteException {
 
@@ -515,10 +590,12 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
 
         destinationIban = destinationIban.trim().toUpperCase();
 
+        // Validate standard Italian IBAN format (27 characters: IT + 2 digits + CIN + ABI + CAB + account)
         if (!destinationIban.matches("IT[0-9]{2}[A-Z][0-9]{10}[A-Z0-9]{12}")) {
             throw new RemoteException("The recipient's IBAN is not valid.");
         }
 
+        // Look up the sender's linked account and encrypted access token
         String sourceSql = """
             SELECT
                 la.external_account_id,
@@ -576,6 +653,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             throw new RemoteException("The source and destination accounts must be different.");
         }
 
+        // Extract the 5-digit ABI bank code (characters 5..9) from the Italian IBAN to route the transfer
         String destinationAbi = destinationIban.substring(5, 10);
 
         String destinationBankSql = """
@@ -623,7 +701,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             throw new RemoteException("Your bank is currently unavailable. Please try again later.");
         }
 
-        // Intra-bank transfer
+        // Case 1: Same bank -> execute a single local ACID transfer directly on the source bank
         if (sourceBankId.equals(destinationBankId)) {
             try {
                 return sourceBank.transfer(
@@ -638,6 +716,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             }
         }
 
+        // Case 2: Different banks -> coordinate an interbank Saga transfer
         BankRemote destinationBank;
 
         try {
@@ -654,7 +733,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
 
         UUID referenceId = UUID.randomUUID();
 
-        // STEP 1: Persist Saga state as DEBIT_PENDING before calling source bank
+        // Saga Step 1: Record the transfer as DEBIT_PENDING in the database before debiting
         saveTransferState(
                 referenceId,
                 userId,
@@ -668,7 +747,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                 "DEBIT_PENDING"
         );
 
-        // STEP 2: Debit the source account
+        // Saga Step 2: Debit the sender's account on the source bank
         TransactionResult debitResult;
 
         try {
@@ -681,7 +760,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                     description
             );
         } catch (RemoteException e) {
-            // Leave status as DEBIT_PENDING; background worker will check and recover
+            // Network timeout/crash: keep DEBIT_PENDING so the recovery worker can verify if debit succeeded
             return new TransactionResult(
                     false,
                     "Transfer is being processed. Please check your transaction history shortly.",
@@ -700,6 +779,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
 
         if (!debitResult.isSuccessful()) {
+            // Debit was explicitly rejected (e.g., insufficient funds) -> mark FAILED, no refund needed
             updateTransferStatus(referenceId, "FAILED", false);
             return new TransactionResult(
                     false,
@@ -709,10 +789,10 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             );
         }
 
-        // Source debit confirmed
+        // Debit succeeded -> update Saga state to DEBITED
         updateTransferStatus(referenceId, "DEBITED", false);
 
-        // Trigger a 10s pause only if the transfer description contains "TEST_DELAY"
+        // Optional fault-injection hook to test crash recovery mid-transfer
         if (description != null && description.toUpperCase().contains("TEST_DELAY")) {
             System.out.println("[FAULT-TEST] Source debited (" + referenceId + "). Pausing 10s before contacting destination bank...");
             try {
@@ -722,7 +802,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             }
         }
 
-        // STEP 3: Credit the destination account
+        // Saga Step 3: Credit the recipient's account on the destination bank
         TransactionResult creditResult;
 
         try {
@@ -735,7 +815,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                     description
             );
         } catch (RemoteException e) {
-            // Leave status as DEBITED; background worker will retry credit or reverse
+            // Destination unreachable after debit: recovery worker will retry credit or refund sender
             return new TransactionResult(
                     false,
                     "Amount debited. The recipient's bank is temporarily unreachable; "
@@ -756,7 +836,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
 
         if (!creditResult.isSuccessful()) {
-            // Destination explicitly rejected the transfer -> reverse immediately
+            // Destination rejected the credit (e.g., unknown IBAN) -> execute compensating reversal
             updateTransferStatus(referenceId, "CREDIT_FAILED", false);
 
             try {
@@ -777,7 +857,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                     );
                 }
             } catch (RemoteException ignored) {
-                // Background worker will retry reverseInterbankTransfer
+                // If source bank is temporarily down during reversal, recovery worker will finish the refund
             }
 
             return new TransactionResult(
@@ -789,7 +869,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
             );
         }
 
-        // Both debit and credit succeeded
+        // Both debit and credit succeeded -> Saga completed
         updateTransferStatus(referenceId, "COMPLETED", false);
 
         return new TransactionResult(
@@ -800,13 +880,18 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         );
     }
 
-    // Background worker that resolves incomplete interbank transfers
+    /**
+     * Background recovery task that scans {@code interbank_transfers} for stale incomplete
+     * operations ({@code DEBIT_PENDING}, {@code DEBITED}, {@code CREDIT_FAILED}) and either
+     * drives them forward to completion or executes a compensating refund.
+     */
     private void recoverPendingTransfers() {
         String coordinatorKey = System.getenv("INTERBANK_COORDINATOR_KEY");
         if (coordinatorKey == null || coordinatorKey.isBlank()) {
             return;
         }
 
+        // Pick incomplete transfers untouched for at least 5 seconds to avoid racing with active calls
         String selectSql = """
             SELECT reference_id, source_bank_id, source_iban,
                    destination_bank_id, destination_iban,
@@ -835,14 +920,17 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
 
                 try {
                     if ("DEBIT_PENDING".equals(status)) {
+                        // Ask the source bank whether the debit actually went through before the crash
                         BankRemote sourceBank = getBankRemote(sourceBankId);
                         Transaction debitTx = sourceBank.getInterbankTransferStatus(
                                 coordinatorKey, referenceId, "TRANSFER_OUT"
                         );
 
                         if (debitTx != null && "COMPLETED".equals(debitTx.getStatus())) {
+                            // Debit had succeeded -> advance to DEBITED so next step credits destination
                             updateTransferStatus(referenceId, "DEBITED", false);
                         } else if (retryCount >= MAX_RECOVERY_RETRIES) {
+                            // Debit never happened -> safely mark as FAILED
                             updateTransferStatus(referenceId, "FAILED", false);
                         } else {
                             updateTransferStatus(referenceId, "DEBIT_PENDING", true);
@@ -850,11 +938,12 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
 
                     } else if ("DEBITED".equals(status)) {
                         if (retryCount >= MAX_RECOVERY_RETRIES) {
-                            // Too many failed attempts to reach destination -> trigger refund
+                            // Destination remained unreachable -> switch to CREDIT_FAILED to refund sender
                             updateTransferStatus(referenceId, "CREDIT_FAILED", false);
                             continue;
                         }
 
+                        // Retry crediting the destination bank (idempotent call)
                         BankRemote destinationBank = getBankRemote(destinationBankId);
                         TransactionResult creditResult = destinationBank.receiveInterbankTransfer(
                                 coordinatorKey,
@@ -868,13 +957,14 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                         if (creditResult != null && creditResult.isSuccessful()) {
                             updateTransferStatus(referenceId, "COMPLETED", false);
                         } else if (creditResult != null) {
-                            // Explicit rejection from destination bank
+                            // Destination rejected the credit -> mark for reversal
                             updateTransferStatus(referenceId, "CREDIT_FAILED", false);
                         } else {
                             updateTransferStatus(referenceId, "DEBITED", true);
                         }
 
                     } else if ("CREDIT_FAILED".equals(status)) {
+                        // Refund the debited amount back to the sender on the source bank (idempotent call)
                         BankRemote sourceBank = getBankRemote(sourceBankId);
                         TransactionResult reversalResult = sourceBank.reverseInterbankTransfer(
                                 coordinatorKey,
@@ -890,7 +980,7 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
                     }
 
                 } catch (RemoteException e) {
-                    // Bank still offline: increment retry_count and try again on next cycle
+                    // Bank server is still offline -> increment retry counter and try again later
                     updateTransferStatus(referenceId, status, true);
                 }
             }
@@ -900,17 +990,11 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
-    private void saveTransferState(
-            UUID referenceId,
-            UUID userId,
-            String sourceBankId,
-            UUID sourceAccountId,
-            String sourceIban,
-            String destinationBankId,
-            String destinationIban,
-            BigDecimal amount,
-            String description,
-            String status) throws RemoteException {
+    /**
+     * Inserts the initial persistent record for an interbank transfer before any
+     * remote money movement is attempted.
+     */
+    private void saveTransferState(UUID referenceId, UUID userId, String sourceBankId, UUID sourceAccountId, String sourceIban, String destinationBankId, String destinationIban, BigDecimal amount, String description, String status) throws RemoteException {
 
         String sql = """
             INSERT INTO interbank_transfers (
@@ -942,6 +1026,14 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
+    /**
+     * Updates the Saga status (and optionally increments {@code retry_count}) of an
+     * interbank transfer in {@code interbank_transfers}.
+     *
+     * @param referenceId    the unique interbank transfer ID
+     * @param newStatus      the new Saga state
+     * @param incrementRetry {@code true} to increment {@code retry_count} by 1
+     */
     private void updateTransferStatus(UUID referenceId, String newStatus, boolean incrementRetry) {
         String sql = incrementRetry
                 ? """
@@ -967,7 +1059,10 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
-    // Stores the information needed to contact a linked bank account
+    /**
+     * Internal helper holding the decrypted access token and routing details
+     * required to invoke operations on a user's linked bank account.
+     */
     private static class LinkedAccountConnection {
 
         private final UUID accountId;
@@ -981,7 +1076,15 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
-    // Retrieves and decrypts the connection information of a linked account
+    /**
+     * Fetches the connection metadata for a user's linked account and decrypts
+     * its stored bank access token.
+     *
+     * @param userId          the InterBank user ID
+     * @param linkedAccountId the linked account ID
+     * @return a {@link LinkedAccountConnection} ready for remote bank calls
+     * @throws RemoteException if the link is expired/revoked or decryption fails
+     */
     private LinkedAccountConnection getLinkedAccountConnection(UUID userId, UUID linkedAccountId) throws RemoteException {
 
         String sql = """
@@ -1032,7 +1135,15 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         }
     }
 
-    // Retrieves the balance of a linked bank account
+    /**
+     * Retrieves the current balance of a linked bank account by forwarding the
+     * request to the corresponding bank server.
+     *
+     * @param userId          the InterBank user ID
+     * @param linkedAccountId the linked account ID
+     * @return the current balance
+     * @throws RemoteException if the connection is invalid or the bank is unreachable
+     */
     @Override
     public BigDecimal getBalance(UUID userId, UUID linkedAccountId) throws RemoteException {
 
@@ -1046,7 +1157,16 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         return bank.getBalance(account.accessToken, account.accountId);
     }
 
-    // Deposits money into a linked bank account
+    /**
+     * Forwards a deposit request to the external bank managing the linked account.
+     *
+     * @param userId          the InterBank user ID
+     * @param linkedAccountId the linked account ID
+     * @param amount          the positive amount to deposit
+     * @param description     optional operation description
+     * @return the {@link TransactionResult} returned by the bank
+     * @throws RemoteException if validation fails or the bank is unreachable
+     */
     @Override
     public TransactionResult deposit(UUID userId, UUID linkedAccountId, BigDecimal amount, String description) throws RemoteException {
 
@@ -1065,7 +1185,16 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         );
     }
 
-    // Withdraws money from a linked bank account
+    /**
+     * Forwards a withdrawal request to the external bank managing the linked account.
+     *
+     * @param userId          the InterBank user ID
+     * @param linkedAccountId the linked account ID
+     * @param amount          the positive amount to withdraw
+     * @param description     optional operation description
+     * @return the {@link TransactionResult} returned by the bank
+     * @throws RemoteException if validation fails or the bank is unreachable
+     */
     @Override
     public TransactionResult withdraw(UUID userId, UUID linkedAccountId, BigDecimal amount, String description) throws RemoteException {
 
@@ -1084,7 +1213,14 @@ public class CoordinatorRemoteImpl implements CoordinatorRemote {
         );
     }
 
-    // Retrieves the transaction history of a linked bank account
+    /**
+     * Retrieves the transaction history of a linked bank account from the external bank.
+     *
+     * @param userId          the InterBank user ID
+     * @param linkedAccountId the linked account ID
+     * @return the list of {@link Transaction} records
+     * @throws RemoteException if the connection is invalid or the bank is unreachable
+     */
     @Override
     public List<Transaction> getTransactionHistory(UUID userId, UUID linkedAccountId) throws RemoteException {
 

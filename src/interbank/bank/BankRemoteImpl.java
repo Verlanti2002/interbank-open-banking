@@ -1,4 +1,3 @@
-
 package interbank.bank;
 
 import interbank.config.DatabaseConfig;
@@ -9,43 +8,59 @@ import interbank.model.Transaction;
 import interbank.model.TransactionResult;
 import interbank.security.PasswordHasher;
 
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.rmi.RemoteException;
-
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
-
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
-
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 
-import java.math.BigDecimal;
-import java.nio.charset.StandardCharsets;
-
-// Implements the remote operations exposed by a banking institution
+/**
+ * Implements the remote banking operations exposed by a single banking institution
+ * (such as UniCredit, Intesa Sanpaolo, or Banco BPM).
+ * <p>
+ * Handles customer authentication, account queries, intra-bank transfers, and
+ * idempotent interbank operations coordinated by InterBank.
+ */
 public class BankRemoteImpl implements BankRemote {
 
     private static final long TOKEN_VALIDITY_HOURS = 24;
-
     private static final SecureRandom secureRandom = new SecureRandom();
 
     private final String bankId;
     private final String bankName;
 
+    /**
+     * Creates a new remote bank service instance.
+     *
+     * @param bankId   the unique identifier of the bank (e.g., "UNICREDIT")
+     * @param bankName the human-readable display name of the bank
+     */
     public BankRemoteImpl(String bankId, String bankName) {
         this.bankId = bankId;
         this.bankName = bankName;
     }
 
-    // Retrieves the customer associated with a valid access token
+    /**
+     * Validates a customer access token by hashing it with SHA-256 and checking
+     * that it exists, has not expired, and has not been revoked.
+     *
+     * @param connection  an active database connection
+     * @param accessToken the plain-text access token provided by the coordinator
+     * @return the {@link UUID} of the customer owning the token
+     * @throws SQLException    if a database query fails
+     * @throws RemoteException if the token is missing, invalid, or expired
+     */
     private UUID validateAccessToken(Connection connection, String accessToken) throws SQLException, RemoteException {
 
         if (accessToken == null || accessToken.isBlank()) {
@@ -61,6 +76,7 @@ public class BankRemoteImpl implements BankRemote {
                 """;
 
         try {
+            // Hash the incoming token because only SHA-256 hashes are stored in the database
             byte[] tokenHashBytes = MessageDigest
                     .getInstance("SHA-256")
                     .digest(accessToken.getBytes(StandardCharsets.UTF_8));
@@ -86,7 +102,13 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-    // Validates the amount of a banking transaction
+    /**
+     * Checks that a monetary amount is positive, has at most two decimal places,
+     * and fits within the database {@code NUMERIC(19,2)} precision.
+     *
+     * @param amount the monetary amount to validate
+     * @throws RemoteException if the amount is null or invalid
+     */
     private void validateAmount(BigDecimal amount) throws RemoteException {
 
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
@@ -94,19 +116,21 @@ public class BankRemoteImpl implements BankRemote {
         }
 
         if (amount.stripTrailingZeros().scale() > 2) {
-            throw new RemoteException(
-                    "Amount cannot have more than two decimal places."
-            );
+            throw new RemoteException("Amount cannot have more than two decimal places.");
         }
 
         if (amount.precision() - amount.scale() > 17) {
-            throw new RemoteException(
-                    "Amount exceeds the maximum supported value."
-            );
+            throw new RemoteException("Amount exceeds the maximum supported value.");
         }
     }
 
-    // Validates the input of a banking transaction
+    /**
+     * Validates both the target account ID and the transaction amount.
+     *
+     * @param accountId the bank account identifier
+     * @param amount    the monetary amount
+     * @throws RemoteException if either input is invalid
+     */
     private void validateTransactionInput(UUID accountId, BigDecimal amount) throws RemoteException {
 
         if (accountId == null) {
@@ -116,17 +140,22 @@ public class BankRemoteImpl implements BankRemote {
         validateAmount(amount);
     }
 
-    // Validates requests received from the InterBank coordinator
+    /**
+     * Verifies that a privileged interbank call actually comes from the central
+     * InterBank coordinator by comparing the shared secret key in constant time.
+     *
+     * @param coordinatorKey the shared key sent by the coordinator
+     * @throws RemoteException if the key is missing or does not match
+     */
     private void validateCoordinatorKey(String coordinatorKey) throws RemoteException {
 
         String expectedKey = System.getenv("INTERBANK_COORDINATOR_KEY");
 
         if (expectedKey == null || expectedKey.isBlank()) {
-            throw new RemoteException(
-                    "Coordinator key is not configured on this bank server."
-            );
+            throw new RemoteException("Coordinator key is not configured on this bank server.");
         }
 
+        // Constant-time comparison prevents timing side-channel attacks
         if (coordinatorKey == null
                 || !MessageDigest.isEqual(
                 expectedKey.getBytes(StandardCharsets.UTF_8),
@@ -136,7 +165,16 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-    // Retrieves an existing transaction using its reference and type
+    /**
+     * Looks up an existing transaction by its interbank {@code referenceId} and {@code type}.
+     * Used to guarantee idempotency when retries occur.
+     *
+     * @param connection  an active database connection
+     * @param referenceId the unique interbank transfer reference
+     * @param type        the transaction type (e.g., {@code TRANSFER_OUT}, {@code TRANSFER_IN})
+     * @return the matching {@link Transaction}, or {@code null} if not found
+     * @throws SQLException if a database error occurs
+     */
     private Transaction findTransactionByReference(Connection connection, UUID referenceId, String type) throws SQLException {
 
         String sql = """
@@ -175,25 +213,42 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-    // Checks whether the bank server is reachable
+    /**
+     * Simple health-check endpoint used by the coordinator to verify that this bank server is reachable.
+     *
+     * @return always {@code true} when the server is online
+     */
     @Override
     public boolean ping() throws RemoteException {
         return true;
     }
 
-    // Returns the identifier of the banking institution
+    /**
+     * Returns the unique identifier of this banking institution.
+     *
+     * @return the bank ID
+     */
     @Override
     public String getBankId() throws RemoteException {
         return bankId;
     }
 
-    // Returns the name of the banking institution
+    /**
+     * Returns the display name of this banking institution.
+     *
+     * @return the bank name
+     */
     @Override
     public String getBankName() throws RemoteException {
         return bankName;
     }
 
-    // Retrieves the number of bank accounts stored in the database
+    /**
+     * Counts the total number of bank accounts stored in this bank's database.
+     *
+     * @return the total account count
+     * @throws RemoteException if the database query fails
+     */
     @Override
     public int getBankAccountCount() throws RemoteException {
 
@@ -208,14 +263,20 @@ public class BankRemoteImpl implements BankRemote {
             return resultSet.getInt(1);
 
         } catch (SQLException | IllegalStateException e) {
-            throw new RemoteException(
-                    "Unable to retrieve bank account count.",
-                    e
-            );
+            throw new RemoteException("Unable to retrieve bank account count.", e);
         }
     }
 
-    // Authenticates a customer and issues an access token
+    /**
+     * Authenticates a bank customer with their client code and password, generates
+     * a temporary 24-hour access token, stores its SHA-256 hash, and returns the
+     * plain token along with the customer's active bank accounts.
+     *
+     * @param clientCode the customer's 8-character bank login code
+     * @param password   the customer's bank password
+     * @return a {@link BankAuthenticationResult} containing the access token and accounts
+     * @throws RemoteException if credentials are invalid or no active accounts exist
+     */
     @Override
     public BankAuthenticationResult authenticateCustomer(String clientCode, String password) throws RemoteException {
 
@@ -249,6 +310,7 @@ public class BankRemoteImpl implements BankRemote {
 
         try (Connection connection = DatabaseConfig.getConnection()) {
 
+            // Start a manual transaction so token creation is atomic
             connection.setAutoCommit(false);
 
             try {
@@ -258,7 +320,7 @@ public class BankRemoteImpl implements BankRemote {
                 String passwordSalt;
                 int iterations;
 
-                // Retrieve customer credentials
+                // Step 1: Look up stored PBKDF2 password parameters for the client code
                 try (PreparedStatement statement = connection.prepareStatement(credentialsSql)) {
 
                     statement.setString(1, clientCode.trim());
@@ -270,21 +332,20 @@ public class BankRemoteImpl implements BankRemote {
                         }
 
                         customerId = resultSet.getObject("customer_id", UUID.class);
-
                         passwordHash = resultSet.getString("password_hash");
                         passwordSalt = resultSet.getString("password_salt");
                         iterations = resultSet.getInt("iterations");
                     }
                 }
 
-                // Verify customer password
+                // Step 2: Verify the password against the stored salt and hash
                 boolean validPassword = PasswordHasher.verifyPassword(password, passwordSalt, passwordHash, iterations);
 
                 if (!validPassword) {
                     throw new RemoteException("Invalid client code or password.");
                 }
 
-                // Retrieve active customer accounts
+                // Step 3: Load all active bank accounts belonging to this customer
                 List<BankAccountInfo> accounts = new ArrayList<>();
 
                 try (PreparedStatement statement = connection.prepareStatement(accountsSql)) {
@@ -312,7 +373,7 @@ public class BankRemoteImpl implements BankRemote {
                     throw new RemoteException("No active bank accounts found.");
                 }
 
-                // Generate a random access token
+                // Step 4: Generate a random 256-bit token and hash it before saving
                 byte[] tokenBytes = new byte[32];
                 secureRandom.nextBytes(tokenBytes);
 
@@ -320,19 +381,16 @@ public class BankRemoteImpl implements BankRemote {
                         .withoutPadding()
                         .encodeToString(tokenBytes);
 
-                // Calculate the token hash
                 byte[] tokenHashBytes = MessageDigest
                         .getInstance("SHA-256")
                         .digest(accessToken.getBytes(StandardCharsets.UTF_8));
 
                 String tokenHash = HexFormat.of().formatHex(tokenHashBytes);
 
-                // Set token expiration
                 long expirationTime = System.currentTimeMillis() + TOKEN_VALIDITY_HOURS * 60 * 60 * 1000;
-
                 Timestamp expiresAt = new Timestamp(expirationTime);
 
-                // Store only the token hash
+                // Save only the token hash in the database for security
                 try (PreparedStatement statement = connection.prepareStatement(tokenSql)) {
 
                     statement.setObject(1, customerId);
@@ -344,15 +402,13 @@ public class BankRemoteImpl implements BankRemote {
 
                 connection.commit();
 
-                // Return the original token and linked account information
                 return new BankAuthenticationResult(
                         accessToken,
                         expiresAt,
                         accounts
                 );
 
-            } catch (SQLException | GeneralSecurityException |
-                     RemoteException e) {
+            } catch (SQLException | GeneralSecurityException | RemoteException e) {
 
                 connection.rollback();
 
@@ -368,7 +424,14 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-    // Retrieves the balance of a bank account
+    /**
+     * Retrieves the current balance of a customer's bank account.
+     *
+     * @param accessToken the customer's valid access token
+     * @param accountId   the target bank account ID
+     * @return the current account balance
+     * @throws RemoteException if the token is invalid or the account does not belong to the customer
+     */
     @Override
     public BigDecimal getBalance(String accessToken, UUID accountId) throws RemoteException {
 
@@ -386,7 +449,6 @@ public class BankRemoteImpl implements BankRemote {
 
         try (Connection connection = DatabaseConfig.getConnection()) {
 
-            // Validate the access token
             UUID customerId = validateAccessToken(connection, accessToken);
 
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -409,12 +471,23 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-    // Deposits money into a bank account
+    /**
+     * Deposits money into a customer's bank account and records a {@code DEPOSIT} transaction.
+     * Uses row-level locking ({@code FOR UPDATE}) to prevent concurrent balance conflicts.
+     *
+     * @param accessToken the customer's valid access token
+     * @param accountId   the account to credit
+     * @param amount      the positive amount to deposit
+     * @param description optional operation description
+     * @return a {@link TransactionResult} with the updated balance and transaction receipt
+     * @throws RemoteException if validation fails or a database error occurs
+     */
     @Override
     public TransactionResult deposit(String accessToken, UUID accountId, BigDecimal amount, String description) throws RemoteException {
 
         validateTransactionInput(accountId, amount);
 
+        // Lock the account row until commit to prevent concurrent updates
         String accountSql = """
                 SELECT balance, currency
                 FROM bank_accounts
@@ -494,7 +567,6 @@ public class BankRemoteImpl implements BankRemote {
                         resultSet.next();
 
                         transactionId = resultSet.getObject("transaction_id", UUID.class);
-
                         createdAt = resultSet.getTimestamp("created_at");
                     }
                 }
@@ -537,7 +609,16 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-    // Withdraws money from a bank account
+    /**
+     * Withdraws money from a customer's bank account after verifying sufficient funds.
+     *
+     * @param accessToken the customer's valid access token
+     * @param accountId   the account to debit
+     * @param amount      the positive amount to withdraw
+     * @param description optional operation description
+     * @return a {@link TransactionResult} with the updated balance and transaction receipt
+     * @throws RemoteException if funds are insufficient or validation fails
+     */
     @Override
     public TransactionResult withdraw(String accessToken, UUID accountId, BigDecimal amount, String description) throws RemoteException {
 
@@ -626,7 +707,6 @@ public class BankRemoteImpl implements BankRemote {
                         resultSet.next();
 
                         transactionId = resultSet.getObject("transaction_id", UUID.class);
-
                         createdAt = resultSet.getTimestamp("created_at");
                     }
                 }
@@ -669,7 +749,14 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-    // Retrieves the transaction history of a bank account
+    /**
+     * Retrieves all transactions for a customer's account ordered from newest to oldest.
+     *
+     * @param accessToken the customer's valid access token
+     * @param accountId   the target bank account ID
+     * @return a list of {@link Transaction} records
+     * @throws RemoteException if authentication or database access fails
+     */
     @Override
     public List<Transaction> getTransactionHistory(String accessToken, UUID accountId) throws RemoteException {
 
@@ -737,7 +824,18 @@ public class BankRemoteImpl implements BankRemote {
         return transactions;
     }
 
-    // Executes a transfer between two accounts of the same bank
+    /**
+     * Executes an atomic intra-bank transfer between two accounts belonging to this same bank.
+     * Both accounts are locked in deterministic {@code account_id} order to prevent deadlocks.
+     *
+     * @param accessToken     the sender's valid access token
+     * @param sourceAccountId the sender's account ID
+     * @param destinationIban the recipient's IBAN within this bank
+     * @param amount          the positive amount to transfer
+     * @param description     optional payment reference
+     * @return a {@link TransactionResult} describing the outcome
+     * @throws RemoteException if validation fails or either account is invalid
+     */
     @Override
     public TransactionResult transfer(String accessToken, UUID sourceAccountId, String destinationIban, BigDecimal amount, String description) throws RemoteException {
 
@@ -749,6 +847,7 @@ public class BankRemoteImpl implements BankRemote {
 
         destinationIban = destinationIban.trim().toUpperCase();
 
+        // Lock both source and destination rows ordered by account_id to avoid deadlocks
         String accountsSql = """
                 SELECT account_id, customer_id, iban, currency, balance
                 FROM bank_accounts
@@ -800,6 +899,7 @@ public class BankRemoteImpl implements BankRemote {
                 BigDecimal sourceBalance = null;
                 String destinationCurrency = null;
 
+                // Separate the locked rows into source account and destination account
                 try (PreparedStatement statement = connection.prepareStatement(accountsSql)) {
 
                     statement.setObject(1, sourceAccountId);
@@ -834,7 +934,6 @@ public class BankRemoteImpl implements BankRemote {
                     throw new RemoteException("Source account not found or inactive.");
                 }
 
-                // Prevent transfers to the same account
                 if (sourceIban.equalsIgnoreCase(destinationIban)) {
                     throw new RemoteException("Source and destination accounts must be different.");
                 }
@@ -861,6 +960,7 @@ public class BankRemoteImpl implements BankRemote {
                 BigDecimal newBalance = sourceBalance.subtract(amount);
                 UUID referenceId = UUID.randomUUID();
 
+                // Debit sender
                 try (PreparedStatement statement = connection.prepareStatement(debitSql)) {
 
                     statement.setBigDecimal(1, amount);
@@ -868,6 +968,7 @@ public class BankRemoteImpl implements BankRemote {
                     statement.executeUpdate();
                 }
 
+                // Credit recipient
                 try (PreparedStatement statement = connection.prepareStatement(creditSql)) {
 
                     statement.setBigDecimal(1, amount);
@@ -880,6 +981,7 @@ public class BankRemoteImpl implements BankRemote {
                     }
                 }
 
+                // Record TRANSFER_OUT on sender's ledger
                 UUID transactionId;
                 Timestamp createdAt;
 
@@ -898,11 +1000,11 @@ public class BankRemoteImpl implements BankRemote {
                         resultSet.next();
 
                         transactionId = resultSet.getObject("transaction_id", UUID.class);
-
                         createdAt = resultSet.getTimestamp("created_at");
                     }
                 }
 
+                // Record TRANSFER_IN on recipient's ledger with the same referenceId
                 try (PreparedStatement statement = connection.prepareStatement(transactionSql)) {
 
                     statement.setObject(1, destinationAccountId);
@@ -954,20 +1056,26 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-
-    // Retrieves the status of an interbank transfer transaction
+    /**
+     * Queries the status of an interbank transfer step ({@code TRANSFER_OUT}, {@code TRANSFER_IN},
+     * or {@code TRANSFER_REVERSAL}) by its {@code referenceId}.
+     * Used by the coordinator during crash recovery.
+     *
+     * @param coordinatorKey  the shared secret key authenticating the coordinator
+     * @param referenceId     the unique interbank transfer identifier
+     * @param transactionType the step type to look up
+     * @return the matching {@link Transaction}, or {@code null} if not yet recorded
+     * @throws RemoteException if unauthorized or parameters are invalid
+     */
     @Override
     public Transaction getInterbankTransferStatus(String coordinatorKey, UUID referenceId, String transactionType) throws RemoteException {
 
-        // Verifies that the request comes from the Coordinator
         validateCoordinatorKey(coordinatorKey);
 
-        // Validates the transaction reference
         if (referenceId == null) {
             throw new RemoteException("Invalid transfer reference.");
         }
 
-        // Allows only interbank transfer transaction types
         if (!"TRANSFER_OUT".equals(transactionType)
                 && !"TRANSFER_IN".equals(transactionType)
                 && !"TRANSFER_REVERSAL".equals(transactionType)) {
@@ -977,7 +1085,6 @@ public class BankRemoteImpl implements BankRemote {
 
         try (Connection connection = DatabaseConfig.getConnection()) {
 
-            // Searches for the transaction using its reference and type
             return findTransactionByReference(
                     connection,
                     referenceId,
@@ -990,7 +1097,22 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-    // Debits an account for an interbank transfer
+    /**
+     * Debits the sender's account as the first step of an interbank transfer.
+     * <p>
+     * This operation is <b>idempotent</b>: if a {@code TRANSFER_OUT} with the same
+     * {@code referenceId} already exists, it returns the previous result without
+     * debiting the account a second time.
+     *
+     * @param accessToken     the sender's valid access token
+     * @param sourceAccountId the sender's account ID
+     * @param destinationIban the recipient's external IBAN
+     * @param amount          the positive amount to debit
+     * @param referenceId     the unique Saga reference ID generated by the coordinator
+     * @param description     optional payment reference
+     * @return a {@link TransactionResult} confirming the debit or reporting insufficient funds
+     * @throws RemoteException if validation fails or a reference conflict occurs
+     */
     @Override
     public TransactionResult debitInterbankTransfer(String accessToken, UUID sourceAccountId, String destinationIban, BigDecimal amount, UUID referenceId, String description) throws RemoteException {
 
@@ -1024,7 +1146,7 @@ public class BankRemoteImpl implements BankRemote {
                 String currency;
                 BigDecimal currentBalance;
 
-                // Lock the source account
+                // Lock the source account before checking idempotency and balance
                 try (PreparedStatement statement = connection.prepareStatement(accountSql)) {
 
                     statement.setObject(1, sourceAccountId);
@@ -1033,9 +1155,7 @@ public class BankRemoteImpl implements BankRemote {
                     try (ResultSet resultSet = statement.executeQuery()) {
 
                         if (!resultSet.next()) {
-                            throw new RemoteException(
-                                    "Source account not found or access denied."
-                            );
+                            throw new RemoteException("Source account not found or access denied.");
                         }
 
                         sourceIban = resultSet.getString("iban");
@@ -1044,27 +1164,24 @@ public class BankRemoteImpl implements BankRemote {
                     }
                 }
 
-
-// Check whether this transfer was already processed
+                // Idempotency check: verify if this referenceId was already debited
                 Transaction existing = findTransactionByReference(
                         connection, referenceId, "TRANSFER_OUT"
                 );
 
                 if (existing != null) {
 
+                    // Reject if the same referenceId is reused with different parameters
                     if (!"COMPLETED".equals(existing.getStatus())
                             || !existing.getAccountId().equals(sourceAccountId)
                             || existing.getAmount().compareTo(amount) != 0
                             || !existing.getCurrency().equals(currency)
-                            || !destinationIban.equalsIgnoreCase(
-                            existing.getCounterpartyIban())) {
+                            || !destinationIban.equalsIgnoreCase(existing.getCounterpartyIban())) {
 
-                        throw new RemoteException(
-                                "Transfer reference already used for another operation."
-                        );
+                        throw new RemoteException("Transfer reference already used for another operation.");
                     }
 
-                    // Check whether the original debit was already reversed
+                    // If the transfer was already reversed, do not allow reprocessing
                     Transaction reversal = findTransactionByReference(
                             connection, referenceId, "TRANSFER_REVERSAL"
                     );
@@ -1075,9 +1192,7 @@ public class BankRemoteImpl implements BankRemote {
                                 || reversal.getAmount().compareTo(amount) != 0
                                 || !reversal.getCurrency().equals(currency)) {
 
-                            throw new RemoteException(
-                                    "Invalid existing reversal transaction."
-                            );
+                            throw new RemoteException("Invalid existing reversal transaction.");
                         }
 
                         connection.commit();
@@ -1115,14 +1230,14 @@ public class BankRemoteImpl implements BankRemote {
                     );
                 }
 
+                // Subtract amount from the sender's balance
                 String updateSql = """
                         UPDATE bank_accounts
                         SET balance = balance - ?
                         WHERE account_id = ?
                         """;
 
-                try (PreparedStatement statement =
-                             connection.prepareStatement(updateSql)) {
+                try (PreparedStatement statement = connection.prepareStatement(updateSql)) {
 
                     statement.setBigDecimal(1, amount);
                     statement.setObject(2, sourceAccountId);
@@ -1130,12 +1245,11 @@ public class BankRemoteImpl implements BankRemote {
                     int updatedRows = statement.executeUpdate();
 
                     if (updatedRows != 1) {
-                        throw new SQLException(
-                                "Unable to debit source account."
-                        );
+                        throw new SQLException("Unable to debit source account.");
                     }
                 }
 
+                // Insert the TRANSFER_OUT ledger entry
                 String transactionSql = """
                         INSERT INTO transactions (
                             account_id, type, amount, currency, status,
@@ -1148,8 +1262,7 @@ public class BankRemoteImpl implements BankRemote {
                 UUID transactionId;
                 Timestamp createdAt;
 
-                try (PreparedStatement statement =
-                             connection.prepareStatement(transactionSql)) {
+                try (PreparedStatement statement = connection.prepareStatement(transactionSql)) {
 
                     statement.setObject(1, sourceAccountId);
                     statement.setBigDecimal(2, amount);
@@ -1162,9 +1275,7 @@ public class BankRemoteImpl implements BankRemote {
 
                         resultSet.next();
 
-                        transactionId = resultSet.getObject(
-                                "transaction_id", UUID.class
-                        );
+                        transactionId = resultSet.getObject("transaction_id", UUID.class);
 
                         createdAt = resultSet.getTimestamp("created_at");
                     }
@@ -1208,15 +1319,24 @@ public class BankRemoteImpl implements BankRemote {
         }
     }
 
-    // Receives an incoming interbank transfer
+    /**
+     * Credits a local bank account for an incoming interbank transfer.
+     * <p>
+     * Uses {@code ON CONFLICT (reference_id, type) DO NOTHING} to guarantee
+     * idempotency: if the coordinator retries this call after a network timeout,
+     * the balance update is rolled back and the existing confirmation is returned.
+     *
+     * @param coordinatorKey  the shared secret key authenticating the coordinator
+     * @param destinationIban the recipient's local IBAN
+     * @param sourceIban      the sender's external IBAN
+     * @param amount          the positive amount to credit
+     * @param referenceId     the unique Saga reference ID
+     * @param description     optional payment reference
+     * @return a {@link TransactionResult} indicating success or why the transfer was rejected
+     * @throws RemoteException if unauthorized or a database error occurs
+     */
     @Override
-    public TransactionResult receiveInterbankTransfer(
-            String coordinatorKey,
-            String destinationIban,
-            String sourceIban,
-            BigDecimal amount,
-            UUID referenceId,
-            String description) throws RemoteException {
+    public TransactionResult receiveInterbankTransfer(String coordinatorKey, String destinationIban, String sourceIban, BigDecimal amount, UUID referenceId, String description) throws RemoteException {
 
         validateCoordinatorKey(coordinatorKey);
 
@@ -1260,7 +1380,7 @@ public class BankRemoteImpl implements BankRemote {
             connection.setAutoCommit(false);
 
             try {
-                // Locks the destination account
+                // Lock the recipient's account row
                 String accountSql = """
                     SELECT account_id, currency, balance
                     FROM bank_accounts
@@ -1273,8 +1393,7 @@ public class BankRemoteImpl implements BankRemote {
                 String currency;
                 BigDecimal currentBalance;
 
-                try (PreparedStatement statement =
-                             connection.prepareStatement(accountSql)) {
+                try (PreparedStatement statement = connection.prepareStatement(accountSql)) {
 
                     statement.setString(1, destinationIban);
 
@@ -1312,15 +1431,14 @@ public class BankRemoteImpl implements BankRemote {
                     );
                 }
 
-                // Credits the destination account
+                // Optimistically add the amount to the recipient's balance
                 String updateSql = """
                     UPDATE bank_accounts
                     SET balance = balance + ?
                     WHERE account_id = ?
                     """;
 
-                try (PreparedStatement statement =
-                             connection.prepareStatement(updateSql)) {
+                try (PreparedStatement statement = connection.prepareStatement(updateSql)) {
 
                     statement.setBigDecimal(1, amount);
                     statement.setObject(2, destinationAccountId);
@@ -1330,7 +1448,7 @@ public class BankRemoteImpl implements BankRemote {
                     }
                 }
 
-                // Records the incoming transfer only if it does not already exist
+                // Insert TRANSFER_IN only if (reference_id, 'TRANSFER_IN') does not exist yet
                 String transactionSql = """
                     INSERT INTO transactions (
                         account_id,
@@ -1352,8 +1470,7 @@ public class BankRemoteImpl implements BankRemote {
                 UUID transactionId;
                 Timestamp createdAt;
 
-                try (PreparedStatement statement =
-                             connection.prepareStatement(transactionSql)) {
+                try (PreparedStatement statement = connection.prepareStatement(transactionSql)) {
 
                     statement.setObject(1, destinationAccountId);
                     statement.setBigDecimal(2, amount);
@@ -1365,12 +1482,11 @@ public class BankRemoteImpl implements BankRemote {
                     try (ResultSet resultSet = statement.executeQuery()) {
 
                         if (!resultSet.next()) {
-                            // This reference was already used.
-                            // Rollback also cancels the balance update above.
+                            // Duplicate reference detected: undo the balance increment above
                             connection.rollback();
 
-                            try (Connection checkConnection =
-                                         DatabaseConfig.getConnection()) {
+                            // Verify that the existing transaction matches the exact same parameters
+                            try (Connection checkConnection = DatabaseConfig.getConnection()) {
 
                                 String existingSql = """
                                     SELECT account_id, amount, currency,
@@ -1381,13 +1497,11 @@ public class BankRemoteImpl implements BankRemote {
                                       AND status = 'COMPLETED'
                                     """;
 
-                                try (PreparedStatement checkStatement =
-                                             checkConnection.prepareStatement(existingSql)) {
+                                try (PreparedStatement checkStatement = checkConnection.prepareStatement(existingSql)) {
 
                                     checkStatement.setObject(1, referenceId);
 
-                                    try (ResultSet existingResult =
-                                                 checkStatement.executeQuery()) {
+                                    try (ResultSet existingResult = checkStatement.executeQuery()) {
 
                                         if (!existingResult.next()) {
                                             return new TransactionResult(
@@ -1440,13 +1554,11 @@ public class BankRemoteImpl implements BankRemote {
                                     WHERE account_id = ?
                                     """;
 
-                                try (PreparedStatement balanceStatement =
-                                             checkConnection.prepareStatement(balanceSql)) {
+                                try (PreparedStatement balanceStatement = checkConnection.prepareStatement(balanceSql)) {
 
                                     balanceStatement.setObject(1, destinationAccountId);
 
-                                    try (ResultSet balanceResult =
-                                                 balanceStatement.executeQuery()) {
+                                    try (ResultSet balanceResult = balanceStatement.executeQuery()) {
 
                                         if (balanceResult.next()) {
                                             balance = balanceResult.getBigDecimal("balance");
@@ -1500,14 +1612,24 @@ public class BankRemoteImpl implements BankRemote {
             }
 
         } catch (SQLException | IllegalStateException e) {
-            throw new RemoteException(
-                    "Unable to process the incoming transfer.",
-                    e
-            );
+            throw new RemoteException("Unable to process the incoming transfer.", e);
         }
     }
 
-    // Reverses a previously executed interbank debit
+    /**
+     * Executes a compensating transaction ({@code TRANSFER_REVERSAL}) that refunds
+     * a previously debited interbank transfer when the destination bank rejects or
+     * fails to accept the funds.
+     * <p>
+     * This operation is <b>idempotent</b>: calling it multiple times with the same
+     * {@code referenceId} refunds the sender only once.
+     *
+     * @param coordinatorKey the shared secret key authenticating the coordinator
+     * @param referenceId    the unique Saga reference ID of the original debit
+     * @param description    optional explanation for the reversal
+     * @return a {@link TransactionResult} confirming the refund
+     * @throws RemoteException if the original debit does not exist or a database error occurs
+     */
     @Override
     public TransactionResult reverseInterbankTransfer(String coordinatorKey, UUID referenceId, String description) throws RemoteException {
 
@@ -1523,17 +1645,16 @@ public class BankRemoteImpl implements BankRemote {
 
             try {
 
-                // Retrieve the original debit
+                // Step 1: Find the original completed TRANSFER_OUT to know which account and amount to refund
                 Transaction original = findTransactionByReference(connection, referenceId, "TRANSFER_OUT");
 
                 if (original == null || !"COMPLETED".equals(original.getStatus())) {
-
                     throw new RemoteException("Original completed transfer not found.");
                 }
 
                 UUID sourceAccountId = original.getAccountId();
 
-                // Lock the source account
+                // Step 2: Lock the sender's account row
                 String accountsSql = """
                         SELECT account_id, currency, balance
                         FROM bank_accounts
@@ -1564,7 +1685,7 @@ public class BankRemoteImpl implements BankRemote {
                     throw new RemoteException("Original transfer currency does not match the source account.");
                 }
 
-                // Check whether the transfer was already reversed
+                // Step 3: Idempotency check - return immediately if already reversed
                 Transaction existing = findTransactionByReference(connection, referenceId, "TRANSFER_REVERSAL");
 
                 if (existing != null) {
@@ -1587,6 +1708,7 @@ public class BankRemoteImpl implements BankRemote {
                     );
                 }
 
+                // Step 4: Restore the original amount back into the sender's balance
                 String updateSql = """
                         UPDATE bank_accounts
                         SET balance = balance + ?
@@ -1605,6 +1727,7 @@ public class BankRemoteImpl implements BankRemote {
                     }
                 }
 
+                // Step 5: Record the TRANSFER_REVERSAL entry linked by referenceId
                 String transactionSql = """
                         INSERT INTO transactions (
                             account_id, type, amount, currency, status,
@@ -1619,8 +1742,7 @@ public class BankRemoteImpl implements BankRemote {
 
                 String reversalDescription = description;
 
-                if (reversalDescription == null
-                        || reversalDescription.isBlank()) {
+                if (reversalDescription == null || reversalDescription.isBlank()) {
                     reversalDescription = "Reversal of interbank transfer";
                 }
 
@@ -1638,7 +1760,6 @@ public class BankRemoteImpl implements BankRemote {
                         resultSet.next();
 
                         transactionId = resultSet.getObject("transaction_id", UUID.class);
-
                         createdAt = resultSet.getTimestamp("created_at");
                     }
                 }
